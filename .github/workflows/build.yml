@@ -82,24 +82,30 @@ jobs:
           import re
           p = 'dec/AndroidManifest.xml'
           s = open(p, encoding='utf-8').read()
-          if 'com.modmenu.ModApp' not in s:
+          # Keep the game's own Application class (com.safedk.android.SafeDKApplication)
+          # untouched; boot the mod from a ContentProvider instead. Android creates
+          # providers before the launcher activity, so we still see every lifecycle
+          # callback, and SafeDK keeps running its original onCreate init.
+          if 'com.modmenu.ModProvider' not in s:
               m = re.search(r'<application[^>]*>', s)
+              if not m:
+                  raise SystemExit('application tag not found in manifest')
               tag = m.group(0)
               new = tag
-              if 'android:name="' in new:
-                  new = re.sub(r'android:name="[^"]*"', 'android:name="com.modmenu.ModApp"', new, count=1)
-              else:
-                  new = new.replace('<application', '<application android:name="com.modmenu.ModApp"', 1)
               if 'extractNativeLibs' not in new:
                   new = new.replace('<application', '<application android:extractNativeLibs="true"', 1)
               elif 'extractNativeLibs="false"' in new:
                   new = new.replace('android:extractNativeLibs="false"', 'android:extractNativeLibs="true"', 1)
-              s = s.replace(tag, new, 1)
+              provider = ('\n        <provider android:name="com.modmenu.ModProvider" '
+                          'android:authorities="com.studion.mergearena.modprovider" '
+                          'android:exported="false" />')
+              s = s.replace(tag, new + provider, 1)
           # merged apk is standalone: drop split-required markers
           s = re.sub(r'<meta-data[^>]*android:name="com\.android\.vending\.splits\.required"[^>]*/>', '', s)
           s = re.sub(r'\s+android:(isSplitRequired|requiredSplitTypes|splitTypes)="[^"]*"', '', s)
           open(p, 'w', encoding='utf-8').write(s)
           print([l for l in s.splitlines() if '<application' in l][:1])
+          print([l for l in s.splitlines() if 'ModProvider' in l][:1])
           PY
 
       - name: inject dex + libs
@@ -121,6 +127,9 @@ jobs:
       - name: rebuild + align + sign
         run: |
           java -Xmx5g -jar apktool.jar b dec -o unsigned.apk >/dev/null
+          # apktool keeps a numeric-looking meta-data string (GPGS APP_ID) with a
+          # leading space; strip it inside the compiled binary manifest.
+          python3 tools/patch_manifest.py unsigned.apk " 618309946955" "618309946955"
           "$BT/zipalign" -f -p 4 unsigned.apk aligned.apk
           "$BT/apksigner" sign --ks menu/keystore.jks --ks-pass pass:shootandhide --key-pass pass:shootandhide \
             --out ludus-1.39.5-mod.apk aligned.apk
@@ -128,7 +137,10 @@ jobs:
           ls -la ludus-1.39.5-mod.apk
           echo "=== merged manifest check ==="
           "$BT/aapt2" dump badging ludus-1.39.5-mod.apk | grep -E 'package:|sdkVersion|targetSdkVersion|native-code'
-          "$BT/aapt2" dump xmltree --file AndroidManifest.xml ludus-1.39.5-mod.apk | grep -E 'requiredSplitTypes|splitTypes|ModApp' | head -5 || echo "no split markers"
+          "$BT/aapt2" dump xmltree --file AndroidManifest.xml ludus-1.39.5-mod.apk > manifest_dump.txt
+          grep -E 'requiredSplitTypes|splitTypes|ModProvider|SafeDKApplication|com\.modmenu\.ModApp' manifest_dump.txt | head -10 || echo "no split markers"
+          echo "--- APP_ID ---"
+          grep -A2 'games.APP_ID' manifest_dump.txt | head -4
           echo "=== merged libs/dex ==="
           unzip -l ludus-1.39.5-mod.apk | grep -E 'lib/arm64-v8a/(libil2cpp|libmain|libmodmenu)\.so|classes13\.dex'
 

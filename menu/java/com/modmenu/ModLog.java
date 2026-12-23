@@ -48,7 +48,6 @@ public final class ModLog {
         });
 
         write("---- menu boot ----");
-        Native.logPath(path());
     }
 
     private static void installMirror(Context ctx) {

@@ -29,6 +29,7 @@ public final class ModOverlay {
 
             detach();
 
+            ModLog.write("attach begin " + activity.getClass().getName());
             if (prefs == null) prefs = new MenuView.Prefs(activity);
             Native.boot();
             Native.logPath(ModLog.path());
@@ -40,6 +41,7 @@ public final class ModOverlay {
 
             hostActivity = activity;
             hostRoot = decor;
+            ModApp.markAttached();
             ModLog.write("overlay attached to " + activity.getClass().getName());
         } catch (Throwable t) {
             ModLog.write("attach failed", t);
