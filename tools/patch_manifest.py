@@ -61,15 +61,15 @@ def patch_axml_string(data: bytes, old: str, new: str) -> bytes:
 
     new_str_start = hs + 4 * sc
     new_sz = new_str_start + len(blob)
-    if new_sz != sz:
-        raise SystemExit(f"unexpected string pool size change: {sz} -> {new_sz}")
     pool = struct.pack("<HHI5I", 1, hs, new_sz, sc, 0, flags, new_str_start, 0)
     pool += struct.pack("<%dI" % sc, *new_offs) + bytes(blob)
-    out = data[:sp] + pool + data[sp + sz:]
-    if len(out) != len(data):
-        raise SystemExit("manifest length changed unexpectedly")
-    print(f"patched manifest string {old!r} -> {new!r} ({len(hits)} entr{'y' if len(hits) == 1 else 'ies'})")
-    return out
+    out = bytearray(data[:sp]) + pool + data[sp + sz:]
+    if len(out) > 0xFFFFFFFF:
+        raise SystemExit("manifest grew past 32-bit size")
+    struct.pack_into("<I", out, 4, len(out))
+    print(f"patched manifest string {old!r} -> {new!r} ({len(hits)} entr{'y' if len(hits) == 1 else 'ies'});"
+          f" size {len(data)} -> {len(out)}")
+    return bytes(out)
 
 
 def main() -> None:
