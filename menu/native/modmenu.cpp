@@ -37,6 +37,9 @@ typedef Il2CppClass* (*fn_class_get_parent)(Il2CppClass*);
 typedef void* (*fn_class_get_methods)(Il2CppClass*, void**);
 typedef const char* (*fn_method_get_name)(const Il2CppMethodInfo*);
 typedef uint32_t (*fn_method_get_param_count)(const Il2CppMethodInfo*);
+typedef const Il2CppType* (*fn_method_get_param)(const Il2CppMethodInfo*, uint32_t);
+typedef Il2CppClass* (*fn_class_from_il2cpp_type)(const Il2CppType*);
+typedef const char* (*fn_class_get_namespace)(Il2CppClass*);
 typedef bool (*fn_method_is_generic)(const Il2CppMethodInfo*);
 typedef Il2CppMethodInfo* (*fn_class_get_method_from_name)(Il2CppClass*, const char*, int);
 typedef Il2CppObject* (*fn_runtime_invoke)(const Il2CppMethodInfo*, void*, void**, Il2CppObject**);
@@ -59,6 +62,9 @@ struct Api {
     fn_class_get_methods class_get_methods = nullptr;
     fn_method_get_name method_get_name = nullptr;
     fn_method_get_param_count method_get_param_count = nullptr;
+    fn_method_get_param method_get_param = nullptr;
+    fn_class_from_il2cpp_type class_from_il2cpp_type = nullptr;
+    fn_class_get_namespace class_get_namespace = nullptr;
     fn_method_is_generic method_is_generic = nullptr;
     fn_class_get_method_from_name class_get_method_from_name = nullptr;
     fn_runtime_invoke runtime_invoke = nullptr;
@@ -146,7 +152,8 @@ void fatal_signal_handler(int sig, siginfo_t* info, void* uctx) {
 }
 
 void install_signal_handlers() {
-    if (g_sig_installed) return;
+    // Re-install before every risky native call: Crashlytics/other libraries
+    // may replace handlers after our early ContentProvider-time install.
     g_sig_installed = true;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -220,6 +227,9 @@ bool load_api() {
     all &= load_sym(h, "il2cpp_class_get_methods", &api.class_get_methods);
     all &= load_sym(h, "il2cpp_method_get_name", &api.method_get_name);
     all &= load_sym(h, "il2cpp_method_get_param_count", &api.method_get_param_count);
+    all &= load_sym(h, "il2cpp_method_get_param", &api.method_get_param);
+    all &= load_sym(h, "il2cpp_class_from_il2cpp_type", &api.class_from_il2cpp_type);
+    all &= load_sym(h, "il2cpp_class_get_namespace", &api.class_get_namespace);
     all &= load_sym(h, "il2cpp_method_is_generic", &api.method_is_generic);
     all &= load_sym(h, "il2cpp_class_get_method_from_name", &api.class_get_method_from_name, false);
     all &= load_sym(h, "il2cpp_runtime_invoke", &api.runtime_invoke);
@@ -251,7 +261,26 @@ Il2CppClass* find_class(const char* ns, const char* name) {
     return nullptr;
 }
 
-Il2CppMethodInfo* find_method(Il2CppClass* k, const char* name, int argc) {
+bool param_class_matches(Il2CppMethodInfo* m, uint32_t idx, const char* ns, const char* name) {
+    if (!api.method_get_param || !api.class_from_il2cpp_type) return false;
+    const Il2CppType* t = api.method_get_param(m, idx);
+    if (!t) return false;
+    Il2CppClass* k = api.class_from_il2cpp_type(t);
+    if (!k) return false;
+    const char* cn = api.class_get_name(k);
+    if (!cn || std::strcmp(cn, name) != 0) return false;
+    if (ns && api.class_get_namespace) {
+        const char* cns = api.class_get_namespace(k);
+        if (!cns || std::strcmp(cns, ns) != 0) return false;
+    }
+    return true;
+}
+
+// Finds a concrete method by name and parameter count. When p0_name is set,
+// the first parameter's class must match too (needed for overloaded methods
+// such as DiContainer.Resolve(BindingId), Resolve(InjectContext), Resolve(Type)).
+Il2CppMethodInfo* find_method(Il2CppClass* k, const char* name, int argc,
+                              const char* p0_ns = nullptr, const char* p0_name = nullptr) {
     for (Il2CppClass* c = k; c; c = api.class_get_parent(c)) {
         void* iter = nullptr;
         while (true) {
@@ -260,10 +289,25 @@ Il2CppMethodInfo* find_method(Il2CppClass* k, const char* name, int argc) {
             const char* mn = api.method_get_name(m);
             if (!mn || std::strcmp(mn, name) != 0) continue;
             if (api.method_is_generic(m)) continue;
-            if ((int)api.method_get_param_count(m) == argc) return m;
+            if ((int)api.method_get_param_count(m) != argc) continue;
+            if (p0_name && !param_class_matches(m, 0, p0_ns, p0_name)) continue;
+            return m;
         }
     }
     return nullptr;
+}
+
+void log_method_target(const char* where, Il2CppMethodInfo* m) {
+    if (!m) return;
+    void* fn = *(void**)m;
+    Dl_info di;
+    std::memset(&di, 0, sizeof(di));
+    if (fn && dladdr(fn, &di) && di.dli_fbase) {
+        nlog("%s: fn=%p rva=0x%lx", where, fn,
+             (unsigned long)((uintptr_t)fn - (uintptr_t)di.dli_fbase));
+    } else {
+        nlog("%s: fn=%p", where, fn);
+    }
 }
 
 void log_exception(const char* where, Il2CppObject* exc) {
@@ -330,8 +374,9 @@ void* resolve_game() {
     Il2CppObject* ctx = nullptr;
     {
         Il2CppClass* dc = api.object_get_class(container);
-        Il2CppMethodInfo* resolve = find_method(dc, "Resolve", 1);
+        Il2CppMethodInfo* resolve = find_method(dc, "Resolve", 1, "System", "Type");
         if (!resolve) { nlog("DiContainer.Resolve(Type) missing"); return nullptr; }
+        log_method_target("resolve: DiContainer.Resolve(Type)", resolve);
         Il2CppObject* type_obj = api.type_get_object(api.class_get_type(ctx_k));
         if (!type_obj) { nlog("type_get_object failed"); return nullptr; }
         void* params[1] = { (void*)type_obj };
@@ -382,24 +427,30 @@ int get_resource(int type) {
 
 bool set_resource(int type, int amount) {
     Il2CppObject* dict = get_resources();
-    if (!dict) return false;
+    if (!dict) { nlog("set_resource: resources null"); return false; }
     Il2CppClass* dk = api.object_get_class(dict);
     int key = type, val = amount;
     void* params[2] = { &key, &val };
 
     Il2CppMethodInfo* set_item = find_method(dk, "set_Item", 2);
     if (set_item) {
-        bool ok = false;
+        nlog("set_resource: set_Item begin type=%d value=%d", type, amount);
+        log_method_target("set_resource.set_Item", set_item);
         Il2CppObject* exc = nullptr;
         api.runtime_invoke(set_item, dict, params, &exc);
-        ok = (exc == nullptr);
+        bool ok = (exc == nullptr);
         if (!ok) log_exception("Resources.set_Item", exc);
+        nlog("set_resource: set_Item done ok=%d", ok ? 1 : 0);
         if (ok) return true;
+    } else {
+        nlog("set_resource: set_Item not found");
     }
     Il2CppMethodInfo* add = find_method(dk, "Add", 2);
     if (add) {
         bool ok = false;
+        nlog("set_resource: Add begin type=%d value=%d", type, amount);
         invoke(add, dict, params, "Resources.Add", &ok);
+        nlog("set_resource: Add done ok=%d", ok ? 1 : 0);
         if (ok) return true;
     }
     return false;
@@ -513,6 +564,7 @@ void apply_free_spend() {
 
 bool ensure_ready() {
     nlog("ensure_ready: begin api=%d state=%d", api.ok ? 1 : 0, g_state);
+    install_signal_handlers();
     if (!api.ok) load_api();
     nlog("ensure_ready: api_ok=%d", api.ok ? 1 : 0);
     if (!api.ok) return false;
@@ -581,6 +633,7 @@ JNIEXPORT jint JNICALL Java_com_modmenu_Native_nAddResource(JNIEnv*, jclass, jin
     int before = get_resource(type);
     if (before < 0) before = 0;
     int target = before + amount;
+    nlog("add_resource: type=%d amount=%d before=%d target=%d", type, amount, before, target);
 
     bool direct = set_resource(type, target);
     int after = get_resource(type);
