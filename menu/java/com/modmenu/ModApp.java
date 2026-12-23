@@ -59,7 +59,7 @@ public final class ModApp implements Application.ActivityLifecycleCallbacks {
 
     /** Logs why the previous process died using ApplicationExitInfo (API 30+). */
     private static void logPreviousExit(final Application app) {
-        Thread t = new Thread(() -> {
+        Thread thread = new Thread(() -> {
             try {
                 if (Build.VERSION.SDK_INT < 30) return;
                 ActivityManager am = (ActivityManager) app.getSystemService(Context.ACTIVITY_SERVICE);
@@ -92,8 +92,8 @@ public final class ModApp implements Application.ActivityLifecycleCallbacks {
                 ModLog.write("exit history failed", t);
             }
         }, "ludus-exitinfo");
-        t.setDaemon(true);
-        t.start();
+        thread.setDaemon(true);
+        thread.start();
     }
 
     private static String readExitTrace(ApplicationExitInfo info) {
