@@ -54,8 +54,4 @@ jobs:
           wc -l summary.txt
           head -100 summary.txt
           if [ -s summary.txt ]; then cat summary.txt >> "$GITHUB_STEP_SUMMARY"; fi
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dump-summary
-          path: summary.txt
+          gh release upload dump -R "${{ github.repository }}" --clobber summary.txt
