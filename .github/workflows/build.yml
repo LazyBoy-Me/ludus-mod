@@ -97,7 +97,7 @@ jobs:
               s = s.replace(tag, new, 1)
           # merged apk is standalone: drop split-required markers
           s = re.sub(r'<meta-data[^>]*android:name="com\.android\.vending\.splits\.required"[^>]*/>', '', s)
-          s = re.sub(r'\s+android:isSplitRequired="[^"]*"', '', s)
+          s = re.sub(r'\s+android:(isSplitRequired|requiredSplitTypes|splitTypes)="[^"]*"', '', s)
           open(p, 'w', encoding='utf-8').write(s)
           print([l for l in s.splitlines() if '<application' in l][:1])
           PY
@@ -126,6 +126,11 @@ jobs:
             --out ludus-1.39.5-mod.apk aligned.apk
           "$BT/apksigner" verify --print-certs ludus-1.39.5-mod.apk | head -4
           ls -la ludus-1.39.5-mod.apk
+          echo "=== merged manifest check ==="
+          "$BT/aapt2" dump badging ludus-1.39.5-mod.apk | grep -E 'package:|sdkVersion|targetSdkVersion|native-code'
+          "$BT/aapt2" dump xmltree --file AndroidManifest.xml ludus-1.39.5-mod.apk | grep -E 'requiredSplitTypes|splitTypes|ModApp' | head -5 || echo "no split markers"
+          echo "=== merged libs/dex ==="
+          unzip -l ludus-1.39.5-mod.apk | grep -E 'lib/arm64-v8a/(libil2cpp|libmain|libmodmenu)\.so|classes13\.dex'
 
       - name: publish apk to release
         env:
