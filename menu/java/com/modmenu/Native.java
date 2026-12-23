@@ -1,14 +1,34 @@
 package com.modmenu;
 
+import android.os.Handler;
+import android.os.Looper;
+
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 /**
  * Safe JNI bridge into libmodmenu.so.
  *
- * Every call is wrapped: if the library is missing, the ABI is wrong, or the
- * native side throws, the menu keeps working instead of taking the game down.
+ * Every call is wrapped, and every il2cpp call runs on one dedicated worker
+ * thread. The Android UI thread must never enter il2cpp: resolving the game
+ * while Unity is still starting can block for a long time and freeze/kill the
+ * app. Results are delivered back on the main looper.
  */
 public final class Native {
 
-    private static boolean loaded;
+    public interface Callback<T> {
+        void onResult(T value);
+    }
+
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "ludus-native");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static volatile boolean loaded;
 
     static {
         try {
@@ -31,20 +51,51 @@ public final class Native {
     private static native int nSetCheat(int id, boolean on);
     private static native int nAddResource(int type, int amount);
 
-    /** Starts the worker once. Safe to call any number of times. */
+    private static <T> void deliver(Callback<T> cb, T value) {
+        if (cb == null) return;
+        MAIN.post(() -> {
+            try {
+                cb.onResult(value);
+            } catch (Throwable t) {
+                ModLog.write("native callback failed", t);
+            }
+        });
+    }
+
+    private static <T> void submit(final String what, final Callable<T> task, final Callback<T> cb) {
+        if (!loaded) {
+            deliver(cb, null);
+            return;
+        }
+        try {
+            WORKER.execute(() -> {
+                T value = null;
+                try {
+                    value = task.call();
+                } catch (Throwable t) {
+                    ModLog.write("native " + what + " failed", t);
+                }
+                deliver(cb, value);
+            });
+        } catch (Throwable t) {
+            ModLog.write("native queue " + what + " failed", t);
+            deliver(cb, null);
+        }
+    }
+
+    /** Queues the one-time native init. Safe to call any number of times. */
     public static boolean boot() {
         if (!loaded) return false;
-        try {
-            return nInit();
-        } catch (Throwable t) {
-            ModLog.write("native init failed", t);
-            return false;
-        }
+        submit("init", () -> Boolean.valueOf(nInit()), null);
+        return true;
     }
 
     public static void logPath(String path) {
         if (!loaded || path == null || path.isEmpty()) return;
-        try { nSetLogPath(path); } catch (Throwable ignored) {}
+        submit("logPath", () -> {
+            nSetLogPath(path);
+            return null;
+        }, null);
     }
 
     /** 0 = waiting for the engine, 1 = api resolved, 2 = game resolved. */
@@ -53,34 +104,28 @@ public final class Native {
         try { return nState(); } catch (Throwable t) { return -2; }
     }
 
-    public static String diag() {
-        if (!loaded) return "lib not loaded";
-        try {
+    public static void diagAsync(Callback<String> cb) {
+        if (!loaded) {
+            deliver(cb, "lib not loaded");
+            return;
+        }
+        submit("diag", () -> {
             String d = nDiag();
             return d == null ? "" : d;
-        } catch (Throwable t) {
-            return "diag unavailable";
-        }
+        }, cb);
     }
 
-    public static int setCheat(int id, boolean on) {
-        if (!loaded) return -2;
-        try {
-            return nSetCheat(id, on);
-        } catch (Throwable t) {
-            ModLog.write("setCheat " + id + " failed", t);
-            return -3;
-        }
+    public static void setCheatAsync(int id, boolean on) {
+        if (!loaded) return;
+        submit("setCheat", () -> Integer.valueOf(nSetCheat(id, on)), null);
     }
 
-    public static int addResource(int type, int amount) {
-        if (!loaded) return -2;
-        try {
-            return nAddResource(type, amount);
-        } catch (Throwable t) {
-            ModLog.write("addResource " + type + " failed", t);
-            return -3;
+    public static void addResourceAsync(int type, int amount, Callback<Integer> cb) {
+        if (!loaded) {
+            deliver(cb, Integer.valueOf(-2));
+            return;
         }
+        submit("addResource", () -> Integer.valueOf(nAddResource(type, amount)), cb);
     }
 
     public static String stateText() {

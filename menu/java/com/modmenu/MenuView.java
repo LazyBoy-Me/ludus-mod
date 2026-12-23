@@ -51,7 +51,7 @@ public class MenuView extends FrameLayout {
         public boolean cheat(int id) { return sp.getBoolean("cheat" + id, false); }
         public void setCheat(int id, boolean on) {
             sp.edit().putBoolean("cheat" + id, on).apply();
-            if (on && Native.boot()) Native.setCheat(id, true);
+            if (on && Native.boot()) Native.setCheatAsync(id, true);
         }
 
         public boolean open() { return sp.getBoolean("open", false); }
@@ -106,6 +106,7 @@ public class MenuView extends FrameLayout {
 
     private TextView status;
     private boolean appliedOnce = false;
+    private boolean diagInFlight = false;
 
     private int mode = VIEW_MINI;
 
@@ -252,7 +253,7 @@ public class MenuView extends FrameLayout {
         return row(c, label, t);
     }
 
-    private void addResourceRow(LinearLayout parent, Context c, String label, int type, int amount) {
+    private void addResourceRow(LinearLayout parent, Context c, final String label, final int type, final int amount) {
         String gift = "+" + formatAmount(amount);
         TextView button = new TextView(c);
         button.setText(gift);
@@ -268,9 +269,12 @@ public class MenuView extends FrameLayout {
         button.setClickable(true);
         button.setFocusable(true);
         button.setOnClickListener(v -> {
-            int res = Native.addResource(type, amount);
-            ModLog.write("add " + label + " +" + amount + " -> " + res);
-            refreshStatus("+" + formatAmount(amount) + " " + label + " -> " + res);
+            ModLog.write("add " + label + " +" + amount + " requested");
+            refreshStatus("+" + formatAmount(amount) + " " + label + " ...");
+            Native.addResourceAsync(type, amount, res -> {
+                ModLog.write("add " + label + " +" + amount + " -> " + res);
+                refreshStatus("+" + formatAmount(amount) + " " + label + " -> " + res);
+            });
         });
         parent.addView(row(c, label, button));
     }
@@ -392,7 +396,7 @@ public class MenuView extends FrameLayout {
     private void reapplyCheats() {
         if (Native.state() != 2) return;
         for (int id = 0; id <= CHEAT_FREE_SPEND; id++) {
-            if (settings.cheat(id)) Native.setCheat(id, true);
+            if (settings.cheat(id)) Native.setCheatAsync(id, true);
         }
         appliedOnce = true;
     }
@@ -401,12 +405,23 @@ public class MenuView extends FrameLayout {
         refreshStatus("");
     }
 
-    private void refreshStatus(String prefix) {
+    private void refreshStatus(final String prefix) {
         if (status == null) return;
-        String diag = Native.diag();
-        String line = Native.stateText() + (diag.isEmpty() ? "" : "  " + diag);
-        if (prefix != null && !prefix.isEmpty()) line = prefix + "  |  " + line;
-        status.setText(line);
+        if (diagInFlight) {
+            String line = Native.stateText();
+            if (prefix != null && !prefix.isEmpty()) line = prefix + "  |  " + line;
+            status.setText(line);
+            return;
+        }
+        diagInFlight = true;
+        Native.diagAsync(diag -> {
+            diagInFlight = false;
+            if (status == null) return;
+            String d = diag == null ? "" : diag;
+            String line = Native.stateText() + (d.isEmpty() ? "" : "  " + d);
+            if (prefix != null && !prefix.isEmpty()) line = prefix + "  |  " + line;
+            status.setText(line);
+        });
     }
 
     private final Runnable ticker = new Runnable() {

@@ -44,7 +44,7 @@ typedef Il2CppClass* (*fn_object_get_class)(Il2CppObject*);
 typedef const Il2CppType* (*fn_class_get_type)(Il2CppClass*);
 typedef Il2CppObject* (*fn_type_get_object)(const Il2CppType*);
 typedef void (*fn_format_exception)(const Il2CppObject*, char*, int);
-typedef Il2CppClass* (*fn_thread_attach)(Il2CppDomain*);
+typedef void* (*fn_thread_attach)(Il2CppDomain*);
 
 struct Api {
     void* handle = nullptr;
@@ -71,12 +71,12 @@ struct Api {
 };
 
 Api api;
-int g_state = 0; // 0 starting, 1 api ready, 2 game resolved, -1 fault
+volatile int g_state = 0; // 0 starting, 1 api ready, 2 game resolved, -1 fault
 std::mutex g_lock;
 std::string g_log_path;
 int g_log_fd = -1;
 bool g_booted = false;
-bool g_attached = false;
+thread_local bool g_attached = false;
 
 // caches
 void* g_controller = nullptr; // SharedController*
@@ -122,8 +122,10 @@ bool load_sym(void* h, const char* name, T* out, bool required = true) {
 
 bool load_api() {
     if (api.ok) return true;
+    nlog("load_api: opening libil2cpp.so");
     void* h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD);
     if (!h) h = dlopen("libil2cpp.so", RTLD_NOW);
+    nlog("load_api: handle=%p", h);
     if (!h) return false;
     api.handle = h;
     bool all = true;
@@ -213,10 +215,13 @@ bool unbox_bool(Il2CppObject* o) {
 
 bool ensure_attached() {
     if (g_attached) return true;
+    nlog("attach: begin (attach_fn=%d)", api.thread_attach ? 1 : 0);
     if (api.thread_attach && api.domain_get) {
         Il2CppDomain* d = api.domain_get();
+        nlog("attach: domain=%p", (void*)d);
         if (d) {
-            api.thread_attach(d);
+            void* th = api.thread_attach(d);
+            nlog("attach: done thread=%p", th);
             g_attached = true;
         }
     }
@@ -225,14 +230,18 @@ bool ensure_attached() {
 
 void* resolve_game() {
     if (g_controller && g_player && g_resources) return g_controller;
-    ensure_attached();
+    if (!ensure_attached()) nlog("resolve: attach failed");
 
+    nlog("resolve: finding ProjectContext");
     Il2CppClass* pc = find_class("Zenject", "ProjectContext");
-    if (!pc) return nullptr;
+    if (!pc) { nlog("resolve: ProjectContext class missing"); return nullptr; }
+    nlog("resolve: invoking ProjectContext.Instance");
     Il2CppObject* inst = invoke(find_method(pc, "get_Instance", 0), nullptr, nullptr, "ProjectContext.Instance");
-    if (!inst) return nullptr;
+    if (!inst) { nlog("resolve: ProjectContext.Instance null"); return nullptr; }
+    nlog("resolve: ProjectContext.Instance=%p", (void*)inst);
     Il2CppObject* container = invoke(find_method(api.object_get_class(inst), "get_Container", 0), inst, nullptr, "ProjectContext.Container");
-    if (!container) return nullptr;
+    if (!container) { nlog("resolve: Container null"); return nullptr; }
+    nlog("resolve: container=%p", (void*)container);
 
     Il2CppClass* ctx_k = find_class("Core.Common.Providers.Presenters", "ClientContext");
     if (!ctx_k) { nlog("ClientContext class missing"); return nullptr; }
@@ -244,20 +253,26 @@ void* resolve_game() {
         Il2CppObject* type_obj = api.type_get_object(api.class_get_type(ctx_k));
         if (!type_obj) { nlog("type_get_object failed"); return nullptr; }
         void* params[1] = { (void*)type_obj };
+        nlog("resolve: DiContainer.Resolve(ClientContext)");
         ctx = invoke(resolve, container, params, "DiContainer.Resolve(ClientContext)");
     }
-    if (!ctx) { nlog("ClientContext resolve returned null"); return nullptr; }
+    if (!ctx) { nlog("resolve: ClientContext null"); return nullptr; }
+    nlog("resolve: ctx=%p", (void*)ctx);
 
     Il2CppClass* ctx_cls = api.object_get_class(ctx);
+    nlog("resolve: get_Logic");
     Il2CppObject* logic = invoke(find_method(ctx_cls, "get_Logic", 0), ctx, nullptr, "ClientContext.Logic");
     if (!logic) { nlog("Logic null"); return nullptr; }
     g_controller = logic;
 
+    nlog("resolve: get_State");
     Il2CppObject* state = invoke(find_method(api.object_get_class(logic), "get_State", 0), logic, nullptr, "SharedController.State");
     if (state) {
+        nlog("resolve: get_Player");
         Il2CppObject* player = invoke(find_method(api.object_get_class(state), "get_Player", 0), state, nullptr, "ClientState.Player");
         if (player) {
             g_player = player;
+            nlog("resolve: get_Resources");
             Il2CppObject* res = invoke(find_method(api.object_get_class(player), "get_Resources", 0), player, nullptr, "Player.Resources");
             if (res) g_resources = res;
         }
@@ -415,10 +430,13 @@ void apply_free_spend() {
 // ------------------------------------------------------------------- JNI impl
 
 bool ensure_ready() {
+    nlog("ensure_ready: begin api=%d state=%d", api.ok ? 1 : 0, g_state);
     if (!api.ok) load_api();
+    nlog("ensure_ready: api_ok=%d", api.ok ? 1 : 0);
     if (!api.ok) return false;
     if (g_state < 1) g_state = 1;
     resolve_game();
+    nlog("ensure_ready: done ctrl=%p res=%p state=%d", g_controller, g_resources, g_state);
     return g_controller != nullptr && g_resources != nullptr;
 }
 
