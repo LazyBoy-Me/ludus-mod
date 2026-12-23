@@ -1,0 +1,61 @@
+name: dump
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch inputs from inputs release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p in
+          gh release download inputs -R "${{ github.repository }}" -p 'libil2cpp.so' -p 'global-metadata.dat' -D in
+          ls -la in
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '7.0.x'
+
+      - name: Fetch Il2CppDumper
+        run: |
+          curl -sSL -o dumper.zip https://github.com/Perfare/Il2CppDumper/releases/download/v6.7.46/Il2CppDumper-net7-v6.7.46.zip
+          mkdir -p dumper && unzip -o dumper.zip -d dumper
+          ls -la dumper
+
+      - name: Dump
+        run: |
+          mkdir -p out
+          cd dumper
+          dotnet Il2CppDumper.dll "$GITHUB_WORKSPACE/in/libil2cpp.so" "$GITHUB_WORKSPACE/in/global-metadata.dat" "$GITHUB_WORKSPACE/out" || true
+          ls -la "$GITHUB_WORKSPACE/out"
+
+      - name: Publish dump release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          gh release view dump -R "${{ github.repository }}" >/dev/null 2>&1 || gh release create dump -R "${{ github.repository }}" --title "Il2CppDumper output (1.39.5)" --notes "dump.cs / script.json / il2cpp.h"
+          gh release upload dump -R "${{ github.repository }}" --clobber dump.cs script.json il2cpp.h stringliteral.json 2>/dev/null || true
+          zip -q -9 "$GITHUB_WORKSPACE/dump.zip" dump.cs script.json il2cpp.h
+          gh release upload dump -R "${{ github.repository }}" --clobber "$GITHUB_WORKSPACE/dump.zip"
+
+      - name: Target class summary
+        run: |
+          python3 tools/summarize.py out/dump.cs > summary.txt || true
+          wc -l summary.txt
+          head -100 summary.txt
+          if [ -s summary.txt ]; then cat summary.txt >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dump-summary
+          path: summary.txt
