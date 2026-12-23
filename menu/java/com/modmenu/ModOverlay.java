@@ -32,7 +32,8 @@ public final class ModOverlay {
             ModLog.write("attach begin " + activity.getClass().getName());
             if (prefs == null) prefs = new MenuView.Prefs(activity);
             Native.boot();
-            Native.logPath(ModLog.path());
+            ModLog.write("attach prefs view=" + prefs.view() + " open=" + prefs.open()
+                    + " log=" + ModLog.path());
 
             menu = new MenuView(activity, prefs);
             decor.addView(menu, new FrameLayout.LayoutParams(

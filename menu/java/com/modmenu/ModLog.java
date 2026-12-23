@@ -48,6 +48,13 @@ public final class ModLog {
         });
 
         write("---- menu boot ----");
+        if (fd >= 0) {
+            try {
+                Native.logFd(fd);
+            } catch (Throwable t) {
+                write("native logFd failed", t);
+            }
+        }
     }
 
     private static void installMirror(Context ctx) {

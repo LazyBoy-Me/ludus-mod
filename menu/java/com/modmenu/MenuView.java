@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -46,6 +47,14 @@ public class MenuView extends FrameLayout {
 
         Prefs(Context c) {
             sp = c.getSharedPreferences("ludusmod", Context.MODE_PRIVATE);
+            // One-time reset after the startup-freeze fix: always start with the
+            // collapsed handle so nothing native runs while Unity is still loading.
+            if (sp.getInt("prefs_ver", 0) < 2) {
+                sp.edit().putInt("prefs_ver", 2)
+                        .putInt("view", VIEW_MINI)
+                        .putBoolean("open", false)
+                        .commit();
+            }
         }
 
         public boolean cheat(int id) { return sp.getBoolean("cheat" + id, false); }
@@ -107,6 +116,7 @@ public class MenuView extends FrameLayout {
     private TextView status;
     private boolean appliedOnce = false;
     private boolean diagInFlight = false;
+    private long lastDiagAt = 0L;
 
     private int mode = VIEW_MINI;
 
@@ -148,7 +158,8 @@ public class MenuView extends FrameLayout {
 
         mode = settings.view();
         if (mode == VIEW_FULL && !settings.open()) mode = VIEW_MINI;
-        applyMode();
+        applyMode(false);
+        ModLog.write("menu created mode=" + mode + " open=" + settings.open());
 
         postDelayed(ticker, 800);
     }
@@ -369,6 +380,10 @@ public class MenuView extends FrameLayout {
     // ------------------------------------------------------------------ state
 
     private void applyMode() {
+        applyMode(true);
+    }
+
+    private void applyMode(boolean allowNative) {
         boolean full = mode == VIEW_FULL;
         panel.setVisibility(full ? VISIBLE : GONE);
         handle.setVisibility(mode == VIEW_HIDDEN ? GONE : VISIBLE);
@@ -381,8 +396,10 @@ public class MenuView extends FrameLayout {
             settings.setOpen(true);
             placePanel();
             panel.post(this::placePanel);
-            reapplyCheats();
-            refreshStatus();
+            if (allowNative) {
+                reapplyCheats();
+                refreshStatus();
+            }
         }
     }
 
@@ -390,7 +407,7 @@ public class MenuView extends FrameLayout {
         mode = next;
         settings.setView(next);
         if (next != VIEW_FULL) settings.setOpen(false);
-        applyMode();
+        applyMode(true);
     }
 
     private void reapplyCheats() {
@@ -414,8 +431,11 @@ public class MenuView extends FrameLayout {
             return;
         }
         diagInFlight = true;
+        lastDiagAt = SystemClock.uptimeMillis();
+        ModLog.write("diag requested");
         Native.diagAsync(diag -> {
             diagInFlight = false;
+            ModLog.write("diag done: " + diag);
             if (status == null) return;
             String d = diag == null ? "" : diag;
             String line = Native.stateText() + (d.isEmpty() ? "" : "  " + d);
@@ -429,7 +449,10 @@ public class MenuView extends FrameLayout {
         public void run() {
             try {
                 if (Native.state() == 2 && !appliedOnce) reapplyCheats();
-                if (mode == VIEW_FULL) refreshStatus();
+                if (mode == VIEW_FULL && !diagInFlight
+                        && SystemClock.uptimeMillis() - lastDiagAt > 2500) {
+                    refreshStatus();
+                }
             } catch (Throwable ignored) {
             }
             postDelayed(this, 1000);

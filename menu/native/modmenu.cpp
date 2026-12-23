@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <string>
 #include <mutex>
+#include <signal.h>
+#include <ucontext.h>
 
 #define TAG "LudusMod"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -77,6 +79,86 @@ std::string g_log_path;
 int g_log_fd = -1;
 bool g_booted = false;
 thread_local bool g_attached = false;
+
+// crash diagnostics: write fatal signals straight into the menu log fd
+struct sigaction g_prev_segv, g_prev_abrt, g_prev_bus, g_prev_ill, g_prev_fpe;
+bool g_sig_installed = false;
+
+void write_all(int fd, const char* s, size_t n) {
+    while (n > 0) {
+        ssize_t w = write(fd, s, n);
+        if (w <= 0) break;
+        s += w;
+        n -= (size_t)w;
+    }
+}
+
+void fatal_signal_handler(int sig, siginfo_t* info, void* uctx) {
+    int fd = g_log_fd;
+    if (fd >= 0) {
+        uintptr_t pc = 0, lr = 0, sp = 0, fp = 0;
+        uintptr_t addr = (uintptr_t)(info ? info->si_addr : nullptr);
+#if defined(__aarch64__)
+        if (uctx) {
+            ucontext_t* uc = (ucontext_t*)uctx;
+            pc = (uintptr_t)uc->uc_mcontext.pc;
+            fp = (uintptr_t)uc->uc_mcontext.regs[29];
+            lr = (uintptr_t)uc->uc_mcontext.regs[30];
+            sp = (uintptr_t)uc->uc_mcontext.sp;
+        }
+#elif defined(__arm__)
+        if (uctx) {
+            ucontext_t* uc = (ucontext_t*)uctx;
+            pc = (uintptr_t)uc->uc_mcontext.arm_pc;
+            lr = (uintptr_t)uc->uc_mcontext.arm_lr;
+            sp = (uintptr_t)uc->uc_mcontext.arm_sp;
+            fp = (uintptr_t)uc->uc_mcontext.arm_fp;
+        }
+#endif
+        char buf[256];
+        int n = snprintf(buf, sizeof(buf),
+                "\n==== [native] FATAL SIGNAL %d code=%d addr=%p pc=%p lr=%p sp=%p fp=%p\n",
+                sig, info ? info->si_code : 0, (void*)addr, (void*)pc,
+                (void*)lr, (void*)sp, (void*)fp);
+        if (n > 0) {
+            if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+            write_all(fd, buf, (size_t)n);
+        }
+    }
+    struct sigaction* prev = nullptr;
+    switch (sig) {
+        case SIGSEGV: prev = &g_prev_segv; break;
+        case SIGABRT: prev = &g_prev_abrt; break;
+        case SIGBUS:  prev = &g_prev_bus;  break;
+        case SIGILL:  prev = &g_prev_ill;  break;
+        case SIGFPE:  prev = &g_prev_fpe;  break;
+    }
+    if (prev && (prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
+        prev->sa_sigaction(sig, info, uctx);
+        return;
+    }
+    if (prev && prev->sa_handler && prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN) {
+        prev->sa_handler(sig);
+        return;
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void install_signal_handlers() {
+    if (g_sig_installed) return;
+    g_sig_installed = true;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = fatal_signal_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &g_prev_segv);
+    sigaction(SIGABRT, &sa, &g_prev_abrt);
+    sigaction(SIGBUS, &sa, &g_prev_bus);
+    sigaction(SIGILL, &sa, &g_prev_ill);
+    sigaction(SIGFPE, &sa, &g_prev_fpe);
+}
 
 // caches
 void* g_controller = nullptr; // SharedController*
@@ -464,6 +546,18 @@ JNIEXPORT void JNICALL Java_com_modmenu_Native_nSetLogPath(JNIEnv* env, jclass, 
     }
 }
 
+JNIEXPORT void JNICALL Java_com_modmenu_Native_nSetLogFd(JNIEnv*, jclass, jint fd) {
+    if (fd < 0) return;
+    int d = dup(fd);
+    if (d < 0) return;
+    std::lock_guard<std::mutex> lk(g_lock);
+    if (g_log_fd >= 0) close(g_log_fd);
+    g_log_fd = d;
+    g_log_path.clear();
+    install_signal_handlers();
+    nlog("native log fd attached (dup=%d)", d);
+}
+
 JNIEXPORT jint JNICALL Java_com_modmenu_Native_nState(JNIEnv*, jclass) {
     return g_state;
 }
@@ -476,6 +570,7 @@ JNIEXPORT jstring JNICALL Java_com_modmenu_Native_nDiag(JNIEnv* env, jclass) {
         int hard = ensure_ready() ? get_resource(2) : -1;
         snprintf(buf, sizeof(buf), "api=%d ctrl=%d gold=%d gems=%d",
                  api.ok ? 1 : 0, g_controller ? 1 : 0, gold, hard);
+        nlog("diag: %s", buf);
     }
     return env->NewStringUTF(buf);
 }

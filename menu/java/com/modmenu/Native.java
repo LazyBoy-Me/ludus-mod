@@ -46,6 +46,7 @@ public final class Native {
 
     private static native boolean nInit();
     private static native void nSetLogPath(String path);
+    private static native void nSetLogFd(int fd);
     private static native int nState();
     private static native String nDiag();
     private static native int nSetCheat(int id, boolean on);
@@ -96,6 +97,16 @@ public final class Native {
             nSetLogPath(path);
             return null;
         }, null);
+    }
+
+    /** Mirror native logs and crash signals into the MediaStore log fd. */
+    public static void logFd(int fd) {
+        if (!loaded || fd < 0) return;
+        try {
+            nSetLogFd(fd);
+        } catch (Throwable t) {
+            ModLog.write("native logFd failed", t);
+        }
     }
 
     /** 0 = waiting for the engine, 1 = api resolved, 2 = game resolved. */
