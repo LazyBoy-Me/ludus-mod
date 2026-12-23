@@ -1,0 +1,514 @@
+#include <jni.h>
+#include <android/log.h>
+#include <dlfcn.h>
+#include <link.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <cstdarg>
+#include <cstring>
+#include <cstdio>
+#include <cstdint>
+#include <string>
+#include <mutex>
+
+#define TAG "LudusMod"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+
+namespace {
+
+// ---------------------------------------------------------------- il2cpp api
+struct Il2CppDomain;
+struct Il2CppAssembly;
+struct Il2CppImage;
+struct Il2CppClass;
+struct Il2CppMethodInfo;
+struct Il2CppObject;
+struct Il2CppType;
+
+typedef const Il2CppAssembly* const* (*fn_domain_get_assemblies)(const Il2CppDomain*, size_t*);
+typedef Il2CppDomain* (*fn_domain_get)();
+typedef const Il2CppImage* (*fn_assembly_get_image)(const Il2CppAssembly*);
+typedef Il2CppClass* (*fn_class_from_name)(const Il2CppImage*, const char*, const char*);
+typedef const char* (*fn_class_get_name)(Il2CppClass*);
+typedef Il2CppClass* (*fn_class_get_parent)(Il2CppClass*);
+typedef void* (*fn_class_get_methods)(Il2CppClass*, void**);
+typedef const char* (*fn_method_get_name)(const Il2CppMethodInfo*);
+typedef uint32_t (*fn_method_get_param_count)(const Il2CppMethodInfo*);
+typedef bool (*fn_method_is_generic)(const Il2CppMethodInfo*);
+typedef Il2CppMethodInfo* (*fn_class_get_method_from_name)(Il2CppClass*, const char*, int);
+typedef Il2CppObject* (*fn_runtime_invoke)(const Il2CppMethodInfo*, void*, void**, Il2CppObject**);
+typedef Il2CppObject* (*fn_object_new)(Il2CppClass*);
+typedef void* (*fn_object_unbox)(Il2CppObject*);
+typedef Il2CppClass* (*fn_object_get_class)(Il2CppObject*);
+typedef const Il2CppType* (*fn_class_get_type)(Il2CppClass*);
+typedef Il2CppObject* (*fn_type_get_object)(const Il2CppType*);
+typedef void (*fn_format_exception)(const Il2CppObject*, char*, int);
+typedef Il2CppClass* (*fn_thread_attach)(Il2CppDomain*);
+
+struct Api {
+    void* handle = nullptr;
+    fn_domain_get domain_get = nullptr;
+    fn_domain_get_assemblies domain_get_assemblies = nullptr;
+    fn_assembly_get_image assembly_get_image = nullptr;
+    fn_class_from_name class_from_name = nullptr;
+    fn_class_get_name class_get_name = nullptr;
+    fn_class_get_parent class_get_parent = nullptr;
+    fn_class_get_methods class_get_methods = nullptr;
+    fn_method_get_name method_get_name = nullptr;
+    fn_method_get_param_count method_get_param_count = nullptr;
+    fn_method_is_generic method_is_generic = nullptr;
+    fn_class_get_method_from_name class_get_method_from_name = nullptr;
+    fn_runtime_invoke runtime_invoke = nullptr;
+    fn_object_new object_new = nullptr;
+    fn_object_unbox object_unbox = nullptr;
+    fn_object_get_class object_get_class = nullptr;
+    fn_class_get_type class_get_type = nullptr;
+    fn_type_get_object type_get_object = nullptr;
+    fn_format_exception format_exception = nullptr;
+    fn_thread_attach thread_attach = nullptr;
+    bool ok = false;
+};
+
+Api api;
+int g_state = 0; // 0 starting, 1 api ready, 2 game resolved, -1 fault
+std::mutex g_lock;
+std::string g_log_path;
+int g_log_fd = -1;
+bool g_booted = false;
+bool g_attached = false;
+
+// caches
+void* g_controller = nullptr; // SharedController*
+void* g_player = nullptr;     // Player*
+void* g_resources = nullptr;  // DictionarySignalProp<ResourceType,int,int>*
+
+// cheats applied
+bool g_no_ads = false;
+bool g_free_upgrades = false;
+bool g_pass_unlocked = false;
+bool g_no_card_cost = false;
+bool g_free_spend = false;
+
+void nlog(const char* fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    LOGI("%s", buf);
+    if (g_log_fd < 0 && !g_log_path.empty()) {
+        g_log_fd = open(g_log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    }
+    if (g_log_fd >= 0) {
+        char line[1200];
+        int len = snprintf(line, sizeof(line), "[native] %s\n", buf);
+        if (len > 0) { ssize_t r = write(g_log_fd, line, (size_t)len); (void)r; }
+    }
+}
+
+template <typename T>
+bool load_sym(void* h, const char* name, T* out, bool required = true) {
+    dlerror();
+    void* p = dlsym(h, name);
+    if (!p) {
+        if (required) nlog("missing symbol %s", name);
+        return false;
+    }
+    *out = reinterpret_cast<T>(p);
+    return true;
+}
+
+bool load_api() {
+    if (api.ok) return true;
+    void* h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!h) h = dlopen("libil2cpp.so", RTLD_NOW);
+    if (!h) return false;
+    api.handle = h;
+    bool all = true;
+    all &= load_sym(h, "il2cpp_domain_get", &api.domain_get);
+    all &= load_sym(h, "il2cpp_domain_get_assemblies", &api.domain_get_assemblies);
+    all &= load_sym(h, "il2cpp_assembly_get_image", &api.assembly_get_image);
+    all &= load_sym(h, "il2cpp_class_from_name", &api.class_from_name);
+    all &= load_sym(h, "il2cpp_class_get_name", &api.class_get_name);
+    all &= load_sym(h, "il2cpp_class_get_parent", &api.class_get_parent);
+    all &= load_sym(h, "il2cpp_class_get_methods", &api.class_get_methods);
+    all &= load_sym(h, "il2cpp_method_get_name", &api.method_get_name);
+    all &= load_sym(h, "il2cpp_method_get_param_count", &api.method_get_param_count);
+    all &= load_sym(h, "il2cpp_method_is_generic", &api.method_is_generic);
+    all &= load_sym(h, "il2cpp_class_get_method_from_name", &api.class_get_method_from_name, false);
+    all &= load_sym(h, "il2cpp_runtime_invoke", &api.runtime_invoke);
+    all &= load_sym(h, "il2cpp_object_new", &api.object_new);
+    all &= load_sym(h, "il2cpp_object_unbox", &api.object_unbox);
+    all &= load_sym(h, "il2cpp_object_get_class", &api.object_get_class);
+    all &= load_sym(h, "il2cpp_class_get_type", &api.class_get_type);
+    all &= load_sym(h, "il2cpp_type_get_object", &api.type_get_object);
+    all &= load_sym(h, "il2cpp_format_exception", &api.format_exception, false);
+    load_sym(h, "il2cpp_thread_attach", &api.thread_attach, false);
+    api.ok = all;
+    if (!all) nlog("load_api incomplete");
+    return all;
+}
+
+Il2CppClass* find_class(const char* ns, const char* name) {
+    if (!api.ok) return nullptr;
+    Il2CppDomain* d = api.domain_get();
+    if (!d) return nullptr;
+    size_t n = 0;
+    const Il2CppAssembly* const* asms = api.domain_get_assemblies(d, &n);
+    if (!asms) return nullptr;
+    for (size_t i = 0; i < n; i++) {
+        const Il2CppImage* img = api.assembly_get_image(asms[i]);
+        if (!img) continue;
+        Il2CppClass* k = api.class_from_name(img, ns, name);
+        if (k) return k;
+    }
+    return nullptr;
+}
+
+Il2CppMethodInfo* find_method(Il2CppClass* k, const char* name, int argc) {
+    for (Il2CppClass* c = k; c; c = api.class_get_parent(c)) {
+        void* iter = nullptr;
+        while (true) {
+            Il2CppMethodInfo* m = (Il2CppMethodInfo*)api.class_get_methods(c, &iter);
+            if (!m) break;
+            const char* mn = api.method_get_name(m);
+            if (!mn || std::strcmp(mn, name) != 0) continue;
+            if (api.method_is_generic(m)) continue;
+            if ((int)api.method_get_param_count(m) == argc) return m;
+        }
+    }
+    return nullptr;
+}
+
+void log_exception(const char* where, Il2CppObject* exc) {
+    if (!exc) return;
+    char buf[512] = {0};
+    if (api.format_exception) api.format_exception(exc, buf, sizeof(buf) - 1);
+    nlog("%s exception: %s", where, buf);
+}
+
+Il2CppObject* invoke(Il2CppMethodInfo* m, void* obj, void** params, const char* where, bool* ok = nullptr) {
+    if (ok) *ok = false;
+    if (!m) { nlog("%s: method null", where); return nullptr; }
+    Il2CppObject* exc = nullptr;
+    Il2CppObject* res = api.runtime_invoke(m, obj, params, &exc);
+    if (exc) { log_exception(where, exc); return nullptr; }
+    if (ok) *ok = true;
+    return res;
+}
+
+int unbox_int(Il2CppObject* o) {
+    if (!o) return 0;
+    return *(int*)api.object_unbox(o);
+}
+
+bool unbox_bool(Il2CppObject* o) {
+    if (!o) return false;
+    return *(bool*)api.object_unbox(o);
+}
+
+// ------------------------------------------------------------ game resolving
+
+bool ensure_attached() {
+    if (g_attached) return true;
+    if (api.thread_attach && api.domain_get) {
+        Il2CppDomain* d = api.domain_get();
+        if (d) {
+            api.thread_attach(d);
+            g_attached = true;
+        }
+    }
+    return g_attached;
+}
+
+void* resolve_game() {
+    if (g_controller && g_player && g_resources) return g_controller;
+    ensure_attached();
+
+    Il2CppClass* pc = find_class("Zenject", "ProjectContext");
+    if (!pc) return nullptr;
+    Il2CppObject* inst = invoke(find_method(pc, "get_Instance", 0), nullptr, nullptr, "ProjectContext.Instance");
+    if (!inst) return nullptr;
+    Il2CppObject* container = invoke(find_method(api.object_get_class(inst), "get_Container", 0), inst, nullptr, "ProjectContext.Container");
+    if (!container) return nullptr;
+
+    Il2CppClass* ctx_k = find_class("Core.Common.Providers.Presenters", "ClientContext");
+    if (!ctx_k) { nlog("ClientContext class missing"); return nullptr; }
+    Il2CppObject* ctx = nullptr;
+    {
+        Il2CppClass* dc = api.object_get_class(container);
+        Il2CppMethodInfo* resolve = find_method(dc, "Resolve", 1);
+        if (!resolve) { nlog("DiContainer.Resolve(Type) missing"); return nullptr; }
+        Il2CppObject* type_obj = api.type_get_object(api.class_get_type(ctx_k));
+        if (!type_obj) { nlog("type_get_object failed"); return nullptr; }
+        void* params[1] = { (void*)type_obj };
+        ctx = invoke(resolve, container, params, "DiContainer.Resolve(ClientContext)");
+    }
+    if (!ctx) { nlog("ClientContext resolve returned null"); return nullptr; }
+
+    Il2CppClass* ctx_cls = api.object_get_class(ctx);
+    Il2CppObject* logic = invoke(find_method(ctx_cls, "get_Logic", 0), ctx, nullptr, "ClientContext.Logic");
+    if (!logic) { nlog("Logic null"); return nullptr; }
+    g_controller = logic;
+
+    Il2CppObject* state = invoke(find_method(api.object_get_class(logic), "get_State", 0), logic, nullptr, "SharedController.State");
+    if (state) {
+        Il2CppObject* player = invoke(find_method(api.object_get_class(state), "get_Player", 0), state, nullptr, "ClientState.Player");
+        if (player) {
+            g_player = player;
+            Il2CppObject* res = invoke(find_method(api.object_get_class(player), "get_Resources", 0), player, nullptr, "Player.Resources");
+            if (res) g_resources = res;
+        }
+    }
+    nlog("resolved controller=%p player=%p resources=%p", g_controller, g_player, g_resources);
+    if (g_controller && g_player && g_resources) g_state = 2;
+    return g_controller;
+}
+
+Il2CppObject* get_resources() {
+    resolve_game();
+    return (Il2CppObject*)g_resources;
+}
+
+int get_resource(int type) {
+    Il2CppObject* dict = get_resources();
+    if (!dict) return -1;
+    Il2CppMethodInfo* get_item = find_method(api.object_get_class(dict), "get_Item", 1);
+    if (!get_item) return -1;
+    int key = type;
+    void* params[1] = { &key };
+    Il2CppObject* res = invoke(get_item, dict, params, "Resources.get_Item");
+    return res ? unbox_int(res) : -1;
+}
+
+bool set_resource(int type, int amount) {
+    Il2CppObject* dict = get_resources();
+    if (!dict) return false;
+    Il2CppClass* dk = api.object_get_class(dict);
+    int key = type, val = amount;
+    void* params[2] = { &key, &val };
+
+    Il2CppMethodInfo* set_item = find_method(dk, "set_Item", 2);
+    if (set_item) {
+        bool ok = false;
+        Il2CppObject* exc = nullptr;
+        api.runtime_invoke(set_item, dict, params, &exc);
+        ok = (exc == nullptr);
+        if (!ok) log_exception("Resources.set_Item", exc);
+        if (ok) return true;
+    }
+    Il2CppMethodInfo* add = find_method(dk, "Add", 2);
+    if (add) {
+        bool ok = false;
+        invoke(add, dict, params, "Resources.Add", &ok);
+        if (ok) return true;
+    }
+    return false;
+}
+
+// --------------------------------------------------------------- code patches
+
+bool patch_method(Il2CppClass* k, const char* name, int argc, uint32_t w0, uint32_t w1) {
+    if (!k) return false;
+    Il2CppMethodInfo* m = find_method(k, name, argc);
+    if (!m) { nlog("patch: %s/%d not found", name, argc); return false; }
+    void* fn = *(void**)m; // methodPointer is the first field of MethodInfo
+    if (!fn) { nlog("patch: %s/%d has no methodPointer", name, argc); return false; }
+    uint32_t insns[2] = { w0, w1 };
+    uintptr_t ps = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uintptr_t start = (uintptr_t)fn & ~(ps - 1);
+    uintptr_t end = (((uintptr_t)fn + sizeof(insns)) + ps - 1) & ~(ps - 1);
+    size_t len = (size_t)(end - start);
+
+    if (mprotect((void*)start, len, PROT_READ | PROT_WRITE) != 0) {
+        if (mprotect((void*)start, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+            nlog("patch: mprotect rw failed for %s/%d (errno)", name, argc);
+            return false;
+        }
+    }
+    memcpy(fn, insns, sizeof(insns));
+    __builtin___clear_cache((char*)fn, (char*)fn + sizeof(insns));
+    mprotect((void*)start, len, PROT_READ | PROT_EXEC);
+    nlog("patch: %s/%d @ %p -> %08x %08x", name, argc, fn, w0, w1);
+    return true;
+}
+
+bool patch_bool(Il2CppClass* k, const char* name, int argc, bool value) {
+    return patch_method(k, name, argc, value ? 0x52800020u : 0x52800000u, 0xD65F03C0u);
+}
+
+bool patch_int(Il2CppClass* k, const char* name, int argc, int value) {
+    uint32_t imm = (uint32_t)(value & 0xFFFF);
+    return patch_method(k, name, argc, 0x52800000u | (imm << 5), 0xD65F03C0u);
+}
+
+bool patch_void_noop(Il2CppClass* k, const char* name, int argc) {
+    return patch_method(k, name, argc, 0xD65F03C0u, 0xD65F03C0u);
+}
+
+void apply_no_ads() {
+    if (g_no_ads) return;
+    Il2CppClass* ads = find_class("Ads", "AdsController");
+    if (!ads) { nlog("no_ads: AdsController missing"); return; }
+    bool a = patch_bool(ads, "TryShowRewardedAd", 1, false);
+    bool b = patch_bool(ads, "TryShowRewardedAd", 2, false);
+    bool c = patch_bool(ads, "TryShowInterstitialAd", 1, false);
+    bool d = patch_bool(ads, "TryShowInterstitialAd", 2, false);
+    g_no_ads = a || c;
+    nlog("no_ads applied rewarded=%d/%d interstitial=%d/%d", a, b, c, d);
+}
+
+void apply_free_upgrades() {
+    if (g_free_upgrades) return;
+    bool a = patch_int(find_class("UI.Views.UnitCards", "InfoCardButtonsViewModel"), "GetUpgradeCost", 0, 0);
+    Il2CppClass* sel = find_class("UI.Views.UnitCards.FoundCardMenu", "SelectedFoundUnitCardMenuViewModel");
+    bool b = patch_int(sel, "GetUpgradeCost", 0, 0);
+    bool c = patch_bool(sel, "GetIfEnoughCoinsFroUpgrade", 0, true);
+    Il2CppClass* jok = find_class("UI.Views.Joker", "PurchaseConfirmationJokerCardsViewModel");
+    bool d = patch_int(jok, "get_GoldUpgradeCost", 0, 0);
+    bool e = patch_bool(jok, "GetIfUpgradeCoinsEnough", 0, true);
+    bool f = patch_bool(jok, "get_IsUnitOrJokerCardsInsufficient", 0, false);
+    g_free_upgrades = b || d;
+    nlog("free upgrades infoCard=%d selected=%d/%d joker=%d/%d/%d", a, b, c, d, e, f);
+}
+
+void apply_pass_unlock() {
+    if (g_pass_unlocked) return;
+    Il2CppClass* k = find_class("SharedLogic.Requests.Festivals", "FestivalPremiumAbstract");
+    if (!k) { nlog("pass: FestivalPremiumAbstract missing"); return; }
+    bool a = patch_bool(k, "HasBought", 0, true);
+    bool b = patch_bool(k, "HasBought", 1, true);
+    bool c = patch_bool(k, "HasPremium", 1, true);
+    g_pass_unlocked = a || b || c;
+    nlog("pass unlock HasBought0=%d HasBought1=%d HasPremium=%d", a, b, c);
+}
+
+void apply_no_card_cost() {
+    if (g_no_card_cost) return;
+    Il2CppClass* s1 = find_class("SharedLogic.Definitions", "MergeGameSettings");
+    Il2CppClass* s2 = find_class("SharedLogic.Definitions.Views", "MergeGameSettings");
+    bool a = patch_int(s1, "get_SpawnCost", 0, 0);
+    bool b = patch_int(s1, "get_StartMergePoints", 0, 9999);
+    bool c = patch_bool(s1, "get_DisableMergeTimer", 0, true);
+    bool d = patch_int(s2, "get_SpawnCost", 0, 0);
+    bool e = patch_int(s2, "get_StartMergePoints", 0, 9999);
+    bool f = patch_bool(s2, "get_DisableMergeTimer", 0, true);
+    Il2CppClass* pv = find_class("UI.Views.Battle.Preview", "BaseBattlePreviewViewModel");
+    bool g = patch_int(pv, "GetSpawnCost", 0, 0);
+    bool h = patch_bool(pv, "IfMergePointEnough", 0, true);
+    bool i = patch_bool(pv, "GetCanAddUnit", 0, true);
+    g_no_card_cost = a || d || g;
+    nlog("no card cost spawnCost=%d/%d/%d mergePoints=%d/%d mergeTimer=%d/%d preview=%d/%d", a, d, g, b, e, c, f, h, i);
+}
+
+void apply_free_spend() {
+    if (g_free_spend) return;
+    Il2CppClass* h = find_class("SharedLogic.Actions.Functions.Resources", "PlayerResourcesHelper");
+    if (!h) { nlog("free spend: PlayerResourcesHelper missing"); return; }
+    bool a = patch_void_noop(h, "SubtractResources", 3);
+    g_free_spend = a;
+    nlog("free spend SubtractResources=%d", a);
+}
+
+// ------------------------------------------------------------------- JNI impl
+
+bool ensure_ready() {
+    if (!api.ok) load_api();
+    if (!api.ok) return false;
+    if (g_state < 1) g_state = 1;
+    resolve_game();
+    return g_controller != nullptr && g_resources != nullptr;
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jboolean JNICALL Java_com_modmenu_Native_nInit(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lk(g_lock);
+    if (g_booted) return JNI_TRUE;
+    g_booted = true;
+    nlog("native init requested");
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL Java_com_modmenu_Native_nSetLogPath(JNIEnv* env, jclass, jstring path) {
+    if (!path) return;
+    const char* s = env->GetStringUTFChars(path, nullptr);
+    if (s) {
+        std::lock_guard<std::mutex> lk(g_lock);
+        g_log_path = s;
+        if (g_log_fd >= 0) { close(g_log_fd); g_log_fd = -1; }
+        LOGI("log path set: %s", s);
+        env->ReleaseStringUTFChars(path, s);
+    }
+}
+
+JNIEXPORT jint JNICALL Java_com_modmenu_Native_nState(JNIEnv*, jclass) {
+    return g_state;
+}
+
+JNIEXPORT jstring JNICALL Java_com_modmenu_Native_nDiag(JNIEnv* env, jclass) {
+    char buf[512];
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        int gold = ensure_ready() ? get_resource(1) : -1;
+        int hard = ensure_ready() ? get_resource(2) : -1;
+        snprintf(buf, sizeof(buf), "api=%d ctrl=%d gold=%d gems=%d",
+                 api.ok ? 1 : 0, g_controller ? 1 : 0, gold, hard);
+    }
+    return env->NewStringUTF(buf);
+}
+
+JNIEXPORT jint JNICALL Java_com_modmenu_Native_nAddResource(JNIEnv*, jclass, jint type, jint amount) {
+    std::lock_guard<std::mutex> lk(g_lock);
+    if (!ensure_ready()) { nlog("add_resource: not ready"); return -1; }
+    int before = get_resource(type);
+    if (before < 0) before = 0;
+    int target = before + amount;
+
+    bool direct = set_resource(type, target);
+    int after = get_resource(type);
+    nlog("add_resource: type=%d amount=%d before=%d direct=%d after=%d", type, amount, before, direct ? 1 : 0, after);
+    if (after >= target) return after;
+
+    // Fallback: run the game's own AddResourcesAmountAction through SharedController.
+    Il2CppClass* ak = find_class("SharedLogic.Actions.Cheats", "AddResourcesAmountAction");
+    Il2CppClass* sc = find_class("SharedLogic.Processing", "SharedController");
+    if (ak && sc) {
+        Il2CppObject* action = api.object_new(ak);
+        if (action) {
+            int t = type, amt = amount;
+            void* cargs[2] = { &t, &amt };
+            bool ctor_ok = false;
+            invoke(find_method(ak, ".ctor", 2), action, cargs, "AddResourcesAmountAction.ctor", &ctor_ok);
+            if (ctor_ok) {
+                void* pargs[2] = { (void*)action, nullptr };
+                bool proc_ok = false;
+                Il2CppObject* res = invoke(find_method(sc, "ProcessAction", 2), g_controller, pargs, "SharedController.ProcessAction", &proc_ok);
+                bool ok = proc_ok && res && unbox_bool(res);
+                after = get_resource(type);
+                nlog("add_resource action: ProcessAction ok=%d now=%d", ok ? 1 : 0, after);
+            }
+        }
+    }
+    return after > before ? after : -4;
+}
+
+JNIEXPORT jint JNICALL Java_com_modmenu_Native_nSetCheat(JNIEnv*, jclass, jint id, jboolean on) {
+    std::lock_guard<std::mutex> lk(g_lock);
+    if (!on) return 1;
+    if (!ensure_ready()) { nlog("cheat %d: not ready", id); return -1; }
+    switch (id) {
+        case 0: apply_no_ads(); return g_no_ads ? 1 : 0;
+        case 1: apply_free_upgrades(); return g_free_upgrades ? 1 : 0;
+        case 2: apply_pass_unlock(); return g_pass_unlocked ? 1 : 0;
+        case 3: apply_no_card_cost(); return g_no_card_cost ? 1 : 0;
+        case 4: apply_free_spend(); return g_free_spend ? 1 : 0;
+        default: return -2;
+    }
+}
+
+} // extern "C"

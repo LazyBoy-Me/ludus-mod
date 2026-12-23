@@ -1,0 +1,137 @@
+name: build-menu
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27
+          add-to-path: false
+
+      - name: tools
+        run: |
+          echo "NDK=${{ steps.ndk.outputs.ndk-path }}" >> $GITHUB_ENV
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          AJ=$(ls -d $ANDROID_HOME/platforms/android-* | sort -V | tail -1)/android.jar
+          if [ ! -f "$BT/apksigner" ] || [ ! -f "$AJ" ]; then
+            yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null 2>&1 || true
+            $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-35" "build-tools;35.0.0" >/dev/null
+            BT=$ANDROID_HOME/build-tools/35.0.0
+            AJ=$ANDROID_HOME/platforms/android-35/android.jar
+          fi
+          echo "BT=$BT" >> $GITHUB_ENV
+          echo "AJ=$AJ" >> $GITHUB_ENV
+          ls "$BT" | head -5; echo "$AJ"
+
+      - name: build libmodmenu.so
+        run: |
+          cmake -S menu/native -B build \
+            -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+          ls -la build/libmodmenu.so
+
+      - name: compile java + dex
+        run: |
+          rm -rf classes out && mkdir -p classes out
+          javac -source 8 -target 8 -classpath "$AJ" -d classes $(find menu/java -name '*.java')
+          python3 - <<'PY'
+          import glob, subprocess, os
+          d8 = sorted(glob.glob(os.path.join(os.environ['ANDROID_HOME'], 'build-tools', '*', 'd8')))[-1]
+          files = []
+          for root, _, fs in os.walk('classes'):
+              files += [os.path.join(root, f) for f in fs if f.endswith('.class')]
+          subprocess.check_call([d8, '--release', '--min-api', '26', '--lib', os.environ['AJ'], '--output', 'out'] + files)
+          PY
+          ls -la out
+
+      - name: fetch apks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p apk
+          gh release download apk --repo "$GITHUB_REPOSITORY" --pattern '*.apk' --dir apk
+          ls -la apk
+
+      - name: decode base
+        run: |
+          curl -sL -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar
+          java -Xmx5g -jar apktool.jar d -f -s apk/base.apk -o dec >/dev/null
+          rm -f dec/META-INF/*.RSA dec/META-INF/*.SF dec/META-INF/*.MF
+          # bring native libs from the arm64 split into the single merged apk
+          unzip -o -q apk/split_config.arm64_v8a.apk 'lib/*' -d dec
+          mkdir -p dec/lib/arm64-v8a
+          cp build/libmodmenu.so dec/lib/arm64-v8a/libmodmenu.so
+          python3 - <<'PY'
+          import re
+          p = 'dec/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+          if 'com.modmenu.ModApp' not in s:
+              m = re.search(r'<application[^>]*>', s)
+              tag = m.group(0)
+              new = tag
+              if 'android:name="' in new:
+                  new = re.sub(r'android:name="[^"]*"', 'android:name="com.modmenu.ModApp"', new, count=1)
+              else:
+                  new = new.replace('<application', '<application android:name="com.modmenu.ModApp"', 1)
+              if 'extractNativeLibs' not in new:
+                  new = new.replace('<application', '<application android:extractNativeLibs="true"', 1)
+              elif 'extractNativeLibs="false"' in new:
+                  new = new.replace('android:extractNativeLibs="false"', 'android:extractNativeLibs="true"', 1)
+              s = s.replace(tag, new, 1)
+          # merged apk is standalone: drop split-required markers
+          s = re.sub(r'<meta-data[^>]*android:name="com\.android\.vending\.splits\.required"[^>]*/>', '', s)
+          s = re.sub(r'\s+android:isSplitRequired="[^"]*"', '', s)
+          open(p, 'w', encoding='utf-8').write(s)
+          print([l for l in s.splitlines() if '<application' in l][:1])
+          PY
+
+      - name: inject dex + libs
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, shutil
+          existing = [f for f in os.listdir('dec') if re.fullmatch(r'classes\d*\.dex', f)]
+          idx = 1
+          for f in existing:
+              m = re.fullmatch(r'classes(\d*)\.dex', f)
+              n = int(m.group(1)) if m.group(1) else 1
+              idx = max(idx, n + 1)
+          dst = f'dec/classes{idx}.dex'
+          shutil.copy('out/classes.dex', dst)
+          print('injected', dst, 'existing:', sorted(existing))
+          PY
+          ls -la dec/lib/arm64-v8a | head
+
+      - name: rebuild + align + sign
+        run: |
+          java -Xmx5g -jar apktool.jar b dec -o unsigned.apk >/dev/null
+          "$BT/zipalign" -f -p 4 unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks menu/keystore.jks --ks-pass pass:shootandhide --key-pass pass:shootandhide \
+            --out ludus-1.39.5-mod.apk aligned.apk
+          "$BT/apksigner" verify --print-certs ludus-1.39.5-mod.apk | head -4
+          ls -la ludus-1.39.5-mod.apk
+
+      - name: publish apk to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view build --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create build --repo "$GITHUB_REPOSITORY" --title "ludus mod menu builds" --notes "Ludus 1.39.5 mod menu apk"
+          cp ludus-1.39.5-mod.apk "ludus-1.39.5-mod-${{ github.run_number }}.apk"
+          gh release upload build "ludus-1.39.5-mod-${{ github.run_number }}.apk" --repo "$GITHUB_REPOSITORY" --clobber
