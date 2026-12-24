@@ -221,6 +221,8 @@ bool g_pass_unlocked = false;
 bool g_no_card_cost = false;
 bool g_free_spend = false;
 bool g_reload_protection = false;
+bool g_local_action_bypass = false;
+bool g_bypass_wait_logged = false;
 
 void nlog(const char* fmt, ...) {
     char buf[1024];
@@ -759,6 +761,77 @@ void apply_reload_protection() {
     nlog("reload_protection: applied=%d/%d", ok, total);
 }
 
+// Forced-local execution for ServerActions.
+//
+// SharedController.BeforeEventProcess validates ServerActions and sends them
+// to the server instead of executing them locally. The server then rejects
+// modded state with CommonError, so card upgrades and BattleDone never commit.
+// Context.Execute already contains the full local pipeline
+// (GetValidator+Validate, PreExecute, Execute, ExecuteAsync, Task.Wait, state
+// update), so the IsServerAction result branch is redirected to the existing
+// local-success return at 0x6AD83F4:
+//   6AD8350: 36000520  tbz w0, #0, 0x6AD83F4
+// becomes
+//   6AD8350: 14000029  b   0x6AD83F4
+bool apply_local_action_bypass() {
+    if (g_local_action_bypass) return true;
+    Il2CppClass* sc = find_class("SharedLogic.Processing", "SharedController");
+    if (!sc) {
+        if (!g_bypass_wait_logged) {
+            g_bypass_wait_logged = true;
+            nlog("local_bypass: SharedController not ready yet");
+        }
+        return false;
+    }
+    void* fn = follow_thunks(sc, "BeforeEventProcess", 1);
+    if (!fn) { nlog("local_bypass: BeforeEventProcess fn missing"); return false; }
+    uintptr_t rva = g_il2cpp_base ? (uintptr_t)fn - g_il2cpp_base : 0;
+    const uintptr_t site_off = 0x250; // 0x6AD8350 - 0x6AD8100
+    const uintptr_t expect_rva = 0x6AD8100UL;
+    const uint32_t expect_insn = 0x36000520u; // tbz w0,#0,0x6AD83F4
+    const uint32_t forced_insn = 0x14000029u; // b 0x6AD83F4
+    if (rva != expect_rva) {
+        nlog("local_bypass: unexpected BeforeEventProcess rva=0x%lx fn=%p",
+             (unsigned long)rva, fn);
+        return false;
+    }
+    uint8_t* site = (uint8_t*)fn + site_off;
+    uint32_t cur = 0;
+    memcpy(&cur, site, sizeof(cur));
+    nlog("local_bypass: fn=%p site=%p cur=%08x expect=%08x",
+         fn, (void*)site, cur, expect_insn);
+    if (cur == forced_insn) {
+        g_local_action_bypass = true;
+        return true;
+    }
+    if (cur != expect_insn) {
+        nlog("local_bypass: instruction mismatch -> refusing patch");
+        return false;
+    }
+    bool ok = write_exec_bytes(site, &forced_insn, sizeof(forced_insn),
+                               "BeforeEventProcess.local_bypass");
+    nlog("local_bypass: applied=%d", ok ? 1 : 0);
+    if (ok) {
+        uint32_t back = 0;
+        memcpy(&back, site, sizeof(back));
+        nlog("local_bypass: back=%08x (local branch forced)", back);
+        g_local_action_bypass = true;
+    }
+    return ok;
+}
+
+void ensure_code_patches() {
+    if (g_reload_protection && g_local_action_bypass) return;
+    if (!api.ok) load_api();
+    if (!api.ok) return;
+    if (!g_reload_protection &&
+        find_class("SharedLogic.Processing", "SharedController") &&
+        find_class("Core", "Loader")) {
+        apply_reload_protection();
+    }
+    if (!g_local_action_bypass) apply_local_action_bypass();
+}
+
 void apply_no_ads() {
     if (g_no_ads) return;
     Il2CppClass* ads = find_class("Ads", "AdsController");
@@ -1006,7 +1079,7 @@ bool ensure_ready() {
     if (!api.ok) return false;
     if (g_state < 1) g_state = 1;
     resolve_game(true);
-    apply_reload_protection();
+    ensure_code_patches();
     return g_controller != nullptr && g_resources != nullptr;
 }
 
@@ -1030,6 +1103,7 @@ JNIEXPORT jboolean JNICALL Java_com_modmenu_Native_nInit(JNIEnv*, jclass) {
     if (g_booted) return JNI_TRUE;
     g_booted = true;
     nlog("native init requested");
+    ensure_code_patches();
     return JNI_TRUE;
 }
 
@@ -1080,6 +1154,7 @@ JNIEXPORT jstring JNICALL Java_com_modmenu_Native_nDiag(JNIEnv* env, jclass) {
 
 JNIEXPORT void JNICALL Java_com_modmenu_Native_nMaintain(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lk(g_lock);
+    ensure_code_patches();
     maintain_resources();
 }
 
