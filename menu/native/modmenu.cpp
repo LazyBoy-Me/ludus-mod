@@ -197,10 +197,22 @@ void install_signal_handlers() {
     install_one_signal(SIGFPE, &g_prev_fpe);
 }
 
-// caches
+// caches (always refreshed, never trusted across a scene/state reload)
 void* g_controller = nullptr; // SharedController*
 void* g_player = nullptr;     // Player*
 void* g_resources = nullptr;  // DictionarySignalProp<ResourceType,int,int>*
+uint64_t g_last_resolve_ms = 0;
+
+// Resource freeze floors: after an add succeeds, keep the resource at or
+// above that value if a server state sync / scene reload overwrites it.
+int g_floor[32] = {0};
+uint64_t g_last_restore_ms[32] = {0};
+
+uint64_t mono_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
 
 // cheats applied
 bool g_no_ads = false;
@@ -208,6 +220,7 @@ bool g_free_upgrades = false;
 bool g_pass_unlocked = false;
 bool g_no_card_cost = false;
 bool g_free_spend = false;
+bool g_reload_protection = false;
 
 void nlog(const char* fmt, ...) {
     char buf[1024];
@@ -399,58 +412,92 @@ bool ensure_attached() {
     return g_attached;
 }
 
-void* resolve_game() {
-    if (g_controller && g_player && g_resources) return g_controller;
+bool g_resolve_logged = false;
+
+// Always re-resolves the live game object graph. Cached pointers are never
+// returned without checking because Loader.Reload / server state sync can
+// swap ProjectContext/SharedController/ClientState/Player/Resources.
+void* resolve_game(bool force = false) {
+    uint64_t now = mono_ms();
+    if (!force && g_controller && g_player && g_resources &&
+        now - g_last_resolve_ms < 500) {
+        return g_controller;
+    }
+    g_last_resolve_ms = now;
+    bool verbose = !g_resolve_logged;
     if (!ensure_attached()) nlog("resolve: attach failed");
 
-    nlog("resolve: finding ProjectContext");
+    if (verbose) nlog("resolve: finding ProjectContext");
     Il2CppClass* pc = find_class("Zenject", "ProjectContext");
-    if (!pc) { nlog("resolve: ProjectContext class missing"); return nullptr; }
-    nlog("resolve: invoking ProjectContext.Instance");
+    if (!pc) { nlog("resolve: ProjectContext class missing"); return g_controller; }
+    if (verbose) nlog("resolve: invoking ProjectContext.Instance");
     Il2CppObject* inst = invoke(find_method(pc, "get_Instance", 0), nullptr, nullptr, "ProjectContext.Instance");
-    if (!inst) { nlog("resolve: ProjectContext.Instance null"); return nullptr; }
-    nlog("resolve: ProjectContext.Instance=%p", (void*)inst);
+    if (!inst) { if (verbose) nlog("resolve: ProjectContext.Instance null"); return g_controller; }
+    if (verbose) nlog("resolve: ProjectContext.Instance=%p", (void*)inst);
     Il2CppObject* container = invoke(find_method(api.object_get_class(inst), "get_Container", 0), inst, nullptr, "ProjectContext.Container");
-    if (!container) { nlog("resolve: Container null"); return nullptr; }
-    nlog("resolve: container=%p", (void*)container);
+    if (!container) { nlog("resolve: Container null"); return g_controller; }
+    if (verbose) nlog("resolve: container=%p", (void*)container);
 
     Il2CppClass* ctx_k = find_class("Core.Common.Providers.Presenters", "ClientContext");
-    if (!ctx_k) { nlog("ClientContext class missing"); return nullptr; }
+    if (!ctx_k) { nlog("ClientContext class missing"); return g_controller; }
     Il2CppObject* ctx = nullptr;
     {
         Il2CppClass* dc = api.object_get_class(container);
         Il2CppMethodInfo* resolve = find_method(dc, "Resolve", 1, "System", "Type");
-        if (!resolve) { nlog("DiContainer.Resolve(Type) missing"); return nullptr; }
-        log_method_target("resolve: DiContainer.Resolve(Type)", resolve);
+        if (!resolve) { nlog("DiContainer.Resolve(Type) missing"); return g_controller; }
+        if (verbose) log_method_target("resolve: DiContainer.Resolve(Type)", resolve);
         Il2CppObject* type_obj = api.type_get_object(api.class_get_type(ctx_k));
-        if (!type_obj) { nlog("type_get_object failed"); return nullptr; }
+        if (!type_obj) { nlog("type_get_object failed"); return g_controller; }
         void* params[1] = { (void*)type_obj };
-        nlog("resolve: DiContainer.Resolve(ClientContext)");
+        if (verbose) nlog("resolve: DiContainer.Resolve(ClientContext)");
         ctx = invoke(resolve, container, params, "DiContainer.Resolve(ClientContext)");
     }
-    if (!ctx) { nlog("resolve: ClientContext null"); return nullptr; }
-    nlog("resolve: ctx=%p", (void*)ctx);
+    if (!ctx) { nlog("resolve: ClientContext null"); return g_controller; }
+    if (verbose) nlog("resolve: ctx=%p", (void*)ctx);
 
     Il2CppClass* ctx_cls = api.object_get_class(ctx);
-    nlog("resolve: get_Logic");
+    if (verbose) nlog("resolve: get_Logic");
     Il2CppObject* logic = invoke(find_method(ctx_cls, "get_Logic", 0), ctx, nullptr, "ClientContext.Logic");
-    if (!logic) { nlog("Logic null"); return nullptr; }
-    g_controller = logic;
+    if (!logic) { nlog("resolve: Logic null"); return g_controller; }
 
-    nlog("resolve: get_State");
+    void* old_ctrl = g_controller, *old_pl = g_player, *old_res = g_resources;
+    void* new_pl = nullptr, *new_res = nullptr;
+    if (verbose) nlog("resolve: get_State");
     Il2CppObject* state = invoke(find_method(api.object_get_class(logic), "get_State", 0), logic, nullptr, "SharedController.State");
     if (state) {
-        nlog("resolve: get_Player");
+        if (verbose) nlog("resolve: get_Player");
         Il2CppObject* player = invoke(find_method(api.object_get_class(state), "get_Player", 0), state, nullptr, "ClientState.Player");
         if (player) {
-            g_player = player;
-            nlog("resolve: get_Resources");
+            new_pl = player;
+            if (verbose) nlog("resolve: get_Resources");
             Il2CppObject* res = invoke(find_method(api.object_get_class(player), "get_Resources", 0), player, nullptr, "Player.Resources");
-            if (res) g_resources = res;
+            if (res) new_res = res;
         }
     }
-    nlog("resolved controller=%p player=%p resources=%p", g_controller, g_player, g_resources);
-    if (g_controller && g_player && g_resources) g_state = 2;
+    if ((void*)logic != old_ctrl) {
+        g_controller = logic;
+        g_player = new_pl;
+        g_resources = new_res;
+        nlog("resolve: controller changed %p -> %p player=%p resources=%p",
+             old_ctrl, (void*)logic, new_pl, new_res);
+    } else {
+        if (new_pl) g_player = new_pl;
+        if (new_res) g_resources = new_res;
+    }
+    if (g_player != old_pl) nlog("resolve: player changed %p -> %p", old_pl, g_player);
+    if (g_resources != old_res) nlog("resolve: resources changed %p -> %p", old_res, g_resources);
+
+    if (g_controller && g_player && g_resources) {
+        if (!g_resolve_logged) {
+            nlog("resolved controller=%p player=%p resources=%p",
+                 g_controller, g_player, g_resources);
+            g_resolve_logged = true;
+        }
+        if (g_state != 2) g_state = 2;
+    } else if (verbose) {
+        nlog("resolve: incomplete controller=%p player=%p resources=%p",
+             g_controller, g_player, g_resources);
+    }
     return g_controller;
 }
 
@@ -519,12 +566,82 @@ void log_maps_line(const char* tag, uintptr_t addr) {
     fclose(f);
 }
 
-bool patch_method(Il2CppClass* k, const char* name, int argc, uint32_t w0, uint32_t w1) {
-    if (!k) { nlog("patch: class null for %s/%d", name, argc); return false; }
+bool write_exec_bytes(void* fn, const void* bytes, size_t len, const char* label) {
+    uint32_t orig[4] = { 0, 0, 0, 0 };
+    uint32_t noww[4] = { 0, 0, 0, 0 };
+    size_t show = len < sizeof(orig) ? len : sizeof(orig);
+    memcpy(orig, fn, show);
+    memcpy(noww, bytes, show);
+    uintptr_t ps = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uintptr_t start = (uintptr_t)fn & ~(ps - 1);
+    uintptr_t end = (((uintptr_t)fn + len) + ps - 1) & ~(ps - 1);
+    size_t plen = (size_t)(end - start);
+
+    nlog("patch: %s fn=%p orig=%08x %08x new=%08x %08x len=%zu", label, fn,
+         orig[0], orig[1], noww[0], noww[1], len);
+    log_maps_line("patch.before", (uintptr_t)fn);
+
+    // 1) Preferred: write through /proc/self/mem. The kernel writes into the
+    // private file mapping directly, so page permissions are never changed
+    // (no RW window, no risk of leaving a code page non-executable).
+    {
+        int memfd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+        if (memfd >= 0) {
+            errno = 0;
+            ssize_t wr = pwrite(memfd, bytes, len, (off_t)(uintptr_t)fn);
+            int werr = errno;
+            uint32_t back[4] = { 0, 0, 0, 0 };
+            ssize_t rd = -1;
+            if (wr == (ssize_t)len) {
+                rd = pread(memfd, back, len, (off_t)(uintptr_t)fn);
+            }
+            close(memfd);
+            if (wr == (ssize_t)len && rd == (ssize_t)len &&
+                memcmp(back, bytes, len) == 0) {
+                __builtin___clear_cache((char*)fn, (char*)fn + len);
+                nlog("patch: %s via /proc/self/mem OK", label);
+                log_maps_line("patch.after", (uintptr_t)fn);
+                return true;
+            }
+            nlog("patch: /proc/self/mem write failed %s wr=%zd rd=%zd errno=%d (%s) back=%08x %08x",
+                 label, wr, rd, werr, strerror(werr), back[0], back[1]);
+        } else {
+            nlog("patch: open /proc/self/mem failed errno=%d (%s)", errno, strerror(errno));
+        }
+    }
+
+    // 2) Fallback: RWX-first mprotect, write, then restore RX. Never drop X
+    // before the write, because a failed restore would leave the whole page
+    // non-executable and crash every function sharing the page.
+    errno = 0;
+    if (mprotect((void*)start, plen, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        int e = errno;
+        nlog("patch: mprotect RWX failed %s errno=%d (%s)", label, e, strerror(e));
+        return false;
+    }
+    memcpy(fn, bytes, len);
+    __builtin___clear_cache((char*)fn, (char*)fn + len);
+    errno = 0;
+    if (mprotect((void*)start, plen, PROT_READ | PROT_EXEC) != 0) {
+        int e = errno;
+        nlog("patch: mprotect RX restore failed %s errno=%d (%s) (page left RWX)",
+             label, e, strerror(e));
+    }
+    uint32_t back[4] = { 0, 0, 0, 0 };
+    memcpy(back, fn, show);
+    bool ok = memcmp(back, bytes, len) == 0;
+    nlog("patch: %s via mprotect RWX fallback ok=%d back=%08x %08x",
+         label, ok ? 1 : 0, back[0], back[1]);
+    log_maps_line("patch.after", (uintptr_t)fn);
+    return ok;
+}
+
+void* follow_thunks(Il2CppClass* k, const char* name, int argc) {
+    if (!k) { nlog("patch: class null for %s/%d", name, argc); return nullptr; }
     Il2CppMethodInfo* m = find_method(k, name, argc);
-    if (!m) { nlog("patch: %s/%d not found", name, argc); return false; }
+    if (!m) { nlog("patch: %s/%d not found", name, argc); return nullptr; }
     void* fn = *(void**)m; // methodPointer is the first field of MethodInfo
-    if (!fn) { nlog("patch: %s/%d has no methodPointer", name, argc); return false; }
+    if (!fn) { nlog("patch: %s/%d has no methodPointer", name, argc); return nullptr; }
 
     // Follow ARM64 unconditional branch thunks (e.g. tail-call aliases) so we
     // never overwrite the first bytes of the method that follows a 4-byte thunk.
@@ -538,72 +655,36 @@ bool patch_method(Il2CppClass* k, const char* name, int argc, uint32_t w0, uint3
         nlog("patch: %s/%d thunk %p -> %p", name, argc, fn, target);
         fn = target;
     }
+    return fn;
+}
 
+bool patch_method(Il2CppClass* k, const char* name, int argc, uint32_t w0, uint32_t w1) {
+    void* fn = follow_thunks(k, name, argc);
+    if (!fn) return false;
+    char label[160];
+    snprintf(label, sizeof(label), "%s/%d", name, argc);
     uint32_t insns[2] = { w0, w1 };
-    uint32_t orig[2] = { 0, 0 };
-    memcpy(orig, fn, sizeof(orig));
-    uintptr_t ps = (uintptr_t)sysconf(_SC_PAGESIZE);
-    uintptr_t start = (uintptr_t)fn & ~(ps - 1);
-    uintptr_t end = (((uintptr_t)fn + sizeof(insns)) + ps - 1) & ~(ps - 1);
-    size_t len = (size_t)(end - start);
+    return write_exec_bytes(fn, insns, sizeof(insns), label);
+}
 
-    nlog("patch: %s/%d fn=%p orig=%08x %08x new=%08x %08x", name, argc, fn,
-         orig[0], orig[1], w0, w1);
-    log_maps_line("patch.before", (uintptr_t)fn);
-
-    // 1) Preferred: write through /proc/self/mem. The kernel writes into the
-    // private file mapping directly, so page permissions are never changed
-    // (no RW window, no risk of leaving a code page non-executable).
-    {
-        int memfd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
-        if (memfd >= 0) {
-            errno = 0;
-            ssize_t wr = pwrite(memfd, insns, sizeof(insns), (off_t)(uintptr_t)fn);
-            int werr = errno;
-            uint32_t back[2] = { 0, 0 };
-            ssize_t rd = -1;
-            if (wr == (ssize_t)sizeof(insns)) {
-                rd = pread(memfd, back, sizeof(back), (off_t)(uintptr_t)fn);
-            }
-            close(memfd);
-            if (wr == (ssize_t)sizeof(insns) && rd == (ssize_t)sizeof(back) &&
-                memcmp(back, insns, sizeof(insns)) == 0) {
-                __builtin___clear_cache((char*)fn, (char*)fn + sizeof(insns));
-                nlog("patch: %s/%d via /proc/self/mem OK", name, argc);
-                log_maps_line("patch.after", (uintptr_t)fn);
-                return true;
-            }
-            nlog("patch: /proc/self/mem write failed %s/%d wr=%zd rd=%zd errno=%d (%s) back=%08x %08x",
-                 name, argc, wr, rd, werr, strerror(werr), back[0], back[1]);
-        } else {
-            nlog("patch: open /proc/self/mem failed errno=%d (%s)", errno, strerror(errno));
-        }
-    }
-
-    // 2) Fallback: RWX-first mprotect, write, then restore RX. Never drop X
-    // before the write, because a failed restore would leave the whole page
-    // non-executable and crash every function sharing the page.
-    errno = 0;
-    if (mprotect((void*)start, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        int e = errno;
-        nlog("patch: mprotect RWX failed %s/%d errno=%d (%s)", name, argc, e, strerror(e));
-        return false;
-    }
-    memcpy(fn, insns, sizeof(insns));
-    __builtin___clear_cache((char*)fn, (char*)fn + sizeof(insns));
-    errno = 0;
-    if (mprotect((void*)start, len, PROT_READ | PROT_EXEC) != 0) {
-        int e = errno;
-        nlog("patch: mprotect RX restore failed %s/%d errno=%d (%s) (page left RWX)",
-             name, argc, e, strerror(e));
-    }
-    uint32_t back[2] = { 0, 0 };
-    memcpy(back, fn, sizeof(back));
-    bool ok = memcmp(back, insns, sizeof(insns)) == 0;
-    nlog("patch: %s/%d via mprotect RWX fallback ok=%d back=%08x %08x",
-         name, argc, ok ? 1 : 0, back[0], back[1]);
-    log_maps_line("patch.after", (uintptr_t)fn);
-    return ok;
+// Replaces the method entry with an absolute jump to target (via x16):
+//   ldr x16, #8 ; br x16 ; .quad target
+// 16 bytes total; only used on methods whose entry is at least that long.
+bool patch_method_jump(Il2CppClass* k, const char* name, int argc, void* target) {
+    void* fn = follow_thunks(k, name, argc);
+    if (!fn) return false;
+    struct {
+        uint32_t ldr_x16_pc8; // 0x58000050 = ldr x16, [pc, #8]
+        uint32_t br_x16;      // 0xD61F0200 = br x16
+        uint64_t addr;
+    } __attribute__((packed)) stub;
+    stub.ldr_x16_pc8 = 0x58000050u;
+    stub.br_x16 = 0xD61F0200u;
+    stub.addr = (uint64_t)(uintptr_t)target;
+    char label[192];
+    snprintf(label, sizeof(label), "%s/%d->hook", name, argc);
+    nlog("hook: %s/%d fn=%p -> %p", name, argc, fn, target);
+    return write_exec_bytes(fn, &stub, sizeof(stub), label);
 }
 
 bool patch_bool(Il2CppClass* k, const char* name, int argc, bool value) {
@@ -617,6 +698,65 @@ bool patch_int(Il2CppClass* k, const char* name, int argc, int value) {
 
 bool patch_void_noop(Il2CppClass* k, const char* name, int argc) {
     return patch_method(k, name, argc, 0xD65F03C0u, 0xD65F03C0u);
+}
+
+// ------------------------------------------------------- reload interception
+// These stubs are jumped to from patched game methods. They log the trigger
+// into menu.log and neutralize the reload (or return null for dialog builders).
+
+void hook_loader_reload(void* self) {
+    nlog("[hook] Loader.Reload self=%p -> blocked", self);
+}
+void hook_loader_reload_update(void* self) {
+    nlog("[hook] Loader.ReloadOnUpdate self=%p -> blocked", self);
+}
+void hook_loader_reload_sub(void* self) {
+    nlog("[hook] Loader.ReloadOnUpdateSub self=%p -> blocked", self);
+}
+void hook_client_command_reload(void* self, void* args) {
+    nlog("[hook] ClientCommands.Reload self=%p args=%p -> blocked", self, args);
+}
+void* hook_error_dialog(void* self, void* arg) {
+    nlog("[hook] CriticalErrorDialog.Show*AndReload self=%p arg=%p -> blocked/null", self, arg);
+    return nullptr;
+}
+void hook_on_controller_error(void* self, int code, void* msg, void* trace) {
+    nlog("[hook] OnControllerError code=%d self=%p msg=%p trace=%p -> blocked", code, self, msg, trace);
+}
+
+void apply_reload_protection() {
+    if (g_reload_protection) return;
+    g_reload_protection = true;
+    Il2CppClass* loader = find_class("Core", "Loader");
+    Il2CppClass* cc = find_class("Server", "ClientCommands");
+    Il2CppClass* dlg = find_class("UI.Views.Dialogs", "CriticalErrorDialogDisplayer");
+    Il2CppClass* init = find_class("Initialization.InitializationTasks.Implementation", "SharedLogicInitializationTask");
+    nlog("reload_protection: classes loader=%d cc=%d dlg=%d init=%d",
+         loader ? 1 : 0, cc ? 1 : 0, dlg ? 1 : 0, init ? 1 : 0);
+    int ok = 0, total = 0;
+    if (loader) {
+        total += 3;
+        if (patch_method_jump(loader, "Reload", 0, (void*)&hook_loader_reload)) ok++;
+        if (patch_method_jump(loader, "ReloadOnUpdate", 0, (void*)&hook_loader_reload_update)) ok++;
+        if (patch_method_jump(loader, "ReloadOnUpdateSub", 0, (void*)&hook_loader_reload_sub)) ok++;
+    }
+    if (cc) {
+        total++;
+        if (patch_method_jump(cc, "<.ctor>b__9_0", 1, (void*)&hook_client_command_reload)) ok++;
+    }
+    if (dlg) {
+        total += 5;
+        if (patch_method_jump(dlg, "ShowErrorAndReload", 1, (void*)&hook_error_dialog)) ok++;
+        if (patch_method_jump(dlg, "ShowInitializationErrorAndReload", 0, (void*)&hook_error_dialog)) ok++;
+        if (patch_method_jump(dlg, "ShowSessionErrorAndReload", 0, (void*)&hook_error_dialog)) ok++;
+        if (patch_method_jump(dlg, "ShowCdnErrorAndReload", 0, (void*)&hook_error_dialog)) ok++;
+        if (patch_method_jump(dlg, "ShowServerOverloadedAndReload", 0, (void*)&hook_error_dialog)) ok++;
+    }
+    if (init) {
+        total++;
+        if (patch_method_jump(init, "OnControllerError", 3, (void*)&hook_on_controller_error)) ok++;
+    }
+    nlog("reload_protection: applied=%d/%d", ok, total);
 }
 
 void apply_no_ads() {
@@ -833,18 +973,48 @@ bool add_resource_via_helper(int type, int amount) {
     return true;
 }
 
+// Keeps user-added resources above their floor after server state sync or a
+// scene/state reload. Runs on Unity's main thread (posted from Java).
+void maintain_resources() {
+    bool any = false;
+    for (int t = 0; t < 32; t++) if (g_floor[t] > 0) { any = true; break; }
+    if (!any) return;
+    resolve_game(false);
+    if (!g_controller || !g_resources) return;
+    uint64_t now = mono_ms();
+    for (int t = 0; t < 32; t++) {
+        int fl = g_floor[t];
+        if (fl <= 0) continue;
+        int cur = get_resource(t);
+        if (cur < 0 || cur >= fl) continue;
+        if (now - g_last_restore_ms[t] < 800) continue;
+        g_last_restore_ms[t] = now;
+        int delta = fl - cur;
+        nlog("maintain: type=%d cur=%d floor=%d delta=%d restoring", t, cur, fl, delta);
+        bool ok = add_resource_via_helper(t, delta);
+        int after = get_resource(t);
+        nlog("maintain: type=%d ok=%d after=%d floor=%d", t, ok ? 1 : 0, after, fl);
+    }
+}
+
 // ------------------------------------------------------------------- JNI impl
 
 bool ensure_ready() {
-    nlog("ensure_ready: begin api=%d state=%d", api.ok ? 1 : 0, g_state);
+    if (!api.ok && g_state != 1) nlog("ensure_ready: begin api=%d state=%d", api.ok ? 1 : 0, g_state);
     install_signal_handlers();
     if (!api.ok) load_api();
-    nlog("ensure_ready: api_ok=%d", api.ok ? 1 : 0);
     if (!api.ok) return false;
     if (g_state < 1) g_state = 1;
-    resolve_game();
-    nlog("ensure_ready: done ctrl=%p res=%p state=%d", g_controller, g_resources, g_state);
+    resolve_game(true);
+    apply_reload_protection();
     return g_controller != nullptr && g_resources != nullptr;
+}
+
+static void note_floor(int type, int after, int target) {
+    if (after >= target && after > 0 && type >= 0 && type < 32) {
+        if (after > g_floor[type]) g_floor[type] = after;
+        nlog("floor: type=%d floor=%d", type, g_floor[type]);
+    }
 }
 
 } // namespace
@@ -895,13 +1065,22 @@ JNIEXPORT jstring JNICALL Java_com_modmenu_Native_nDiag(JNIEnv* env, jclass) {
     char buf[512];
     {
         std::lock_guard<std::mutex> lk(g_lock);
-        int gold = ensure_ready() ? get_resource(1) : -1;
-        int hard = ensure_ready() ? get_resource(2) : -1;
-        snprintf(buf, sizeof(buf), "api=%d ctrl=%d gold=%d gems=%d",
-                 api.ok ? 1 : 0, g_controller ? 1 : 0, gold, hard);
+        bool ready = ensure_ready();
+        int gold = ready ? get_resource(1) : -1;
+        int hard = ready ? get_resource(2) : -1;
+        int floors = 0;
+        for (int i = 0; i < 32; i++) if (g_floor[i] > 0) floors++;
+        snprintf(buf, sizeof(buf), "api=%d ctrl=%d gold=%d gems=%d floors=%d prot=%d",
+                 api.ok ? 1 : 0, g_controller ? 1 : 0, gold, hard, floors,
+                 g_reload_protection ? 1 : 0);
         nlog("diag: %s", buf);
     }
     return env->NewStringUTF(buf);
+}
+
+JNIEXPORT void JNICALL Java_com_modmenu_Native_nMaintain(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lk(g_lock);
+    maintain_resources();
 }
 
 JNIEXPORT jint JNICALL Java_com_modmenu_Native_nAddResource(JNIEnv*, jclass, jint type, jint amount) {
@@ -920,6 +1099,7 @@ JNIEXPORT jint JNICALL Java_com_modmenu_Native_nAddResource(JNIEnv*, jclass, jin
         after = get_resource(type);
         nlog("add_resource: stage1 action_ok=%d after=%d", act_ok ? 1 : 0, after);
         if (after >= target) {
+            note_floor(type, after, target);
             nlog("add_resource: DONE via action type=%d before=%d after=%d", type, before, after);
             return after;
         }
@@ -930,6 +1110,7 @@ JNIEXPORT jint JNICALL Java_com_modmenu_Native_nAddResource(JNIEnv*, jclass, jin
         after = get_resource(type);
         nlog("add_resource: stage2 helper_ok=%d after=%d", help_ok ? 1 : 0, after);
         if (after >= target) {
+            note_floor(type, after, target);
             nlog("add_resource: DONE via helper type=%d before=%d after=%d", type, before, after);
             return after;
         }
@@ -941,6 +1122,7 @@ JNIEXPORT jint JNICALL Java_com_modmenu_Native_nAddResource(JNIEnv*, jclass, jin
     after = get_resource(type);
     nlog("add_resource: stage3 direct=%d after=%d result=%s", direct ? 1 : 0, after,
          after >= target ? "OK" : "FAILED");
+    note_floor(type, after, target);
     return after >= 0 ? after : -4;
 }
 

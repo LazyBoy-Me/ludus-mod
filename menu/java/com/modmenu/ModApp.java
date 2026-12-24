@@ -156,7 +156,25 @@ public final class ModApp implements Application.ActivityLifecycleCallbacks {
         return activity == null ? "null" : activity.getClass().getName();
     }
 
+    private static boolean isGameActivity(Activity activity) {
+        if (activity == null) return false;
+        for (Class<?> c = activity.getClass(); c != null; c = c.getSuperclass()) {
+            try {
+                c.getDeclaredField("mUnityPlayer");
+                return true;
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        return false;
+    }
+
     private void postAttach(final Activity activity) {
+        if (!isGameActivity(activity)) {
+            ModLog.write("attach skipped non-game activity " + name(activity));
+            return;
+        }
         MAIN.postDelayed(() -> {
             try {
                 ModOverlay.attach(activity);

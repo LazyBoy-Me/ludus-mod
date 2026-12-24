@@ -37,6 +37,7 @@ public final class Native {
     private static volatile Handler unityHandler;
     // Give Unity's engine/il2cpp time to initialize before the first native call.
     private static volatile long unityReadyAt = Long.MAX_VALUE;
+    private static volatile boolean maintainStarted;
 
     static {
         try {
@@ -58,6 +59,7 @@ public final class Native {
     private static native void nSetLogFd(int fd);
     private static native int nState();
     private static native String nDiag();
+    private static native void nMaintain();
     private static native int nSetCheat(int id, boolean on);
     private static native int nAddResource(int type, int amount);
 
@@ -210,10 +212,40 @@ public final class Native {
         }
     }
 
+    /** Keeps added resources above their floor across server state syncs. */
+    private static void startMaintainer() {
+        final Handler h = unityHandler;
+        if (!loaded || h == null || maintainStarted) return;
+        maintainStarted = true;
+        final Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                if (!loaded) { maintainStarted = false; return; }
+                try {
+                    nMarkUnityThread();
+                    nMaintain();
+                } catch (Throwable t) {
+                    ModLog.write("native maintain failed", t);
+                }
+                Handler cur = unityHandler;
+                if (cur != null && loaded) {
+                    if (!cur.postDelayed(this, 400L)) maintainStarted = false;
+                } else {
+                    maintainStarted = false;
+                }
+            }
+        };
+        long delay = unityReadyAt - SystemClock.uptimeMillis();
+        boolean posted = delay > 0 ? h.postDelayed(task, delay) : h.post(task);
+        if (!posted) maintainStarted = false;
+        else ModLog.write("maintainer scheduled delay=" + Math.max(0L, delay) + "ms");
+    }
+
     /** Queues the one-time native init. Safe to call any number of times. */
     public static boolean boot() {
         if (!loaded) return false;
         submitGame("init", () -> Boolean.valueOf(nInit()), null);
+        startMaintainer();
         return true;
     }
 
