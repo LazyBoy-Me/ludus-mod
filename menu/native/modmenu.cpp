@@ -218,7 +218,7 @@ uint64_t mono_ms() {
 bool g_no_ads = false;
 bool g_free_upgrades = false;
 bool g_pass_unlocked = false;
-bool g_no_card_cost = false;
+bool g_unlimited_match_coins = false;
 bool g_free_spend = false;
 bool g_reload_protection = false;
 bool g_local_action_bypass = false;
@@ -702,6 +702,53 @@ bool patch_void_noop(Il2CppClass* k, const char* name, int argc) {
     return patch_method(k, name, argc, 0xD65F03C0u, 0xD65F03C0u);
 }
 
+// Patches a get_SpawnPoints override to return 65535 on every call. The in-match
+// spawn path reads/writes SpawnPoints through BaseUserInfo virtual slots 44/45
+// (UnitsHelper.AddUnitToRandomPlace) and validates through slot 44
+// (BattleField.IsEnoughSpawnPoints), so the getter is the single choke point.
+// 65535 fits in a single movz, keeping the patch to 8 bytes; the base getter is
+// itself only 8 bytes long right before set_SpawnPoints, so a 3-insn constant
+// load would clobber the setter.
+bool patch_spawn_points_getter(const char* ns, const char* cls, const char* tag,
+                               uintptr_t expect_rva, uint32_t expect0, uint32_t expect1) {
+    Il2CppClass* k = find_class(ns, cls);
+    if (!k) { nlog("match_coins: %s class missing", tag); return false; }
+    void* fn = follow_thunks(k, "get_SpawnPoints", 0);
+    if (!fn) { nlog("match_coins: %s get_SpawnPoints/0 missing", tag); return false; }
+    uintptr_t rva = g_il2cpp_base ? (uintptr_t)fn - g_il2cpp_base : 0;
+    const uint32_t new0 = 0x529FFFE0u; // movz w0, #0xffff
+    const uint32_t new1 = 0xD65F03C0u; // ret
+    uint32_t cur0 = 0, cur1 = 0;
+    memcpy(&cur0, fn, 4);
+    memcpy(&cur1, (char*)fn + 4, 4);
+    nlog("match_coins: %s class=%p fn=%p rva=0x%lx cur=%08x %08x expect_rva=0x%lx",
+         tag, k, fn, (unsigned long)rva, cur0, cur1, (unsigned long)expect_rva);
+    if (rva != expect_rva) {
+        nlog("match_coins: %s rva mismatch -> refusing patch", tag);
+        return false;
+    }
+    if (cur0 == new0 && cur1 == new1) {
+        nlog("match_coins: %s already patched", tag);
+        return true;
+    }
+    if (cur0 != expect0 || cur1 != expect1) {
+        nlog("match_coins: %s original bytes mismatch expect=%08x %08x -> refusing patch",
+             tag, expect0, expect1);
+        return false;
+    }
+    uint32_t insns[2] = { new0, new1 };
+    char label[128];
+    snprintf(label, sizeof(label), "%s.get_SpawnPoints", tag);
+    bool ok = write_exec_bytes(fn, insns, sizeof(insns), label);
+    if (ok) {
+        uint32_t back0 = 0, back1 = 0;
+        memcpy(&back0, fn, 4);
+        memcpy(&back1, (char*)fn + 4, 4);
+        nlog("match_coins: %s back=%08x %08x (65535)", tag, back0, back1);
+    }
+    return ok;
+}
+
 // ------------------------------------------------------- reload interception
 // These stubs are jumped to from patched game methods. They log the trigger
 // into menu.log and neutralize the reload (or return null for dialog builders).
@@ -875,18 +922,33 @@ void apply_pass_unlock() {
     nlog("pass unlock HasBought(0)=%d HasBought(1)=%d HasPremium(1)=%d", a, b, c);
 }
 
-void apply_no_card_cost() {
-    if (g_no_card_cost) return;
-    Il2CppClass* s1 = find_class("SharedLogic.Definitions", "MergeGameSettings");
-    bool a = patch_int(s1, "get_SpawnCost", 0, 0);
-    bool b = patch_int(s1, "get_StartMergePoints", 0, 9999);
-    bool c = patch_bool(s1, "get_DisableMergeTimer", 0, true);
-    Il2CppClass* pv = find_class("UI.Views.Battle.Preview", "BaseBattlePreviewViewModel");
-    bool g = patch_int(pv, "GetSpawnCost", 0, 0);
-    bool h = patch_bool(pv, "IfMergePointEnough", 0, true);
-    bool i = patch_bool(pv, "GetCanAddUnit", 0, true);
-    g_no_card_cost = a || g;
-    nlog("no card cost spawnCost=%d/%d mergePoints=%d mergeTimer=%d preview=%d/%d", a, g, b, c, h, i);
+// Unlimited in-match spawn coins. Every read of userInfo.SpawnPoints goes
+// through one of these three virtual overrides:
+//   BaseUserInfo.get_SpawnPoints         0x6B31AE0  (ldr w0,[x0,#0x84]; ret)
+//   UserInfo.get_SpawnPoints             0x6B49D98  (SignalProp at +0x240)
+//   TournamentUserInfo.get_SpawnPoints   0x6B4349C  (SignalProp at +0x2E0)
+// Returning 65535 makes the UI show abundant coins, makes
+// BattleField.IsEnoughSpawnPoints pass, and after each spawn the game's own
+// "SpawnPoints = SpawnPoints - SpawnCost" write still happens but the next
+// read returns 65535 again. Does not need the shared controller, so it can be
+// applied at any time after il2cpp is loaded.
+bool apply_unlimited_match_coins() {
+    if (g_unlimited_match_coins) return true;
+    if (!api.ok) load_api();
+    if (!api.ok) { nlog("match_coins: api not ready"); return false; }
+    bool base = patch_spawn_points_getter(
+        "SharedLogic.MergeGame.Models.Interface", "BaseUserInfo", "BaseUserInfo",
+        0x6B31AE0UL, 0xB9408400u, 0xD65F03C0u);
+    bool user = patch_spawn_points_getter(
+        "SharedLogic.MergeGame.Models.Implementation", "UserInfo", "UserInfo",
+        0x6B49D98UL, 0xF81E0FFEu, 0xA9014FF4u);
+    bool tour = patch_spawn_points_getter(
+        "SharedLogic.MergeGame.Models.Implementation", "TournamentUserInfo", "TournamentUserInfo",
+        0x6B4349CUL, 0xF81E0FFEu, 0xA9014FF4u);
+    g_unlimited_match_coins = base && user && tour;
+    nlog("match_coins: base=%d user=%d tournament=%d applied=%d",
+         base ? 1 : 0, user ? 1 : 0, tour ? 1 : 0, g_unlimited_match_coins ? 1 : 0);
+    return g_unlimited_match_coins;
 }
 
 void apply_free_spend() {
@@ -1144,9 +1206,9 @@ JNIEXPORT jstring JNICALL Java_com_modmenu_Native_nDiag(JNIEnv* env, jclass) {
         int hard = ready ? get_resource(2) : -1;
         int floors = 0;
         for (int i = 0; i < 32; i++) if (g_floor[i] > 0) floors++;
-        snprintf(buf, sizeof(buf), "api=%d ctrl=%d gold=%d gems=%d floors=%d prot=%d",
+        snprintf(buf, sizeof(buf), "api=%d ctrl=%d gold=%d gems=%d floors=%d prot=%d coins=%d",
                  api.ok ? 1 : 0, g_controller ? 1 : 0, gold, hard, floors,
-                 g_reload_protection ? 1 : 0);
+                 g_reload_protection ? 1 : 0, g_unlimited_match_coins ? 1 : 0);
         nlog("diag: %s", buf);
     }
     return env->NewStringUTF(buf);
@@ -1204,12 +1266,18 @@ JNIEXPORT jint JNICALL Java_com_modmenu_Native_nAddResource(JNIEnv*, jclass, jin
 JNIEXPORT jint JNICALL Java_com_modmenu_Native_nSetCheat(JNIEnv*, jclass, jint id, jboolean on) {
     std::lock_guard<std::mutex> lk(g_lock);
     if (!on) return 1;
+    // Match coins only patches static il2cpp method bodies, so it does not
+    // depend on SharedController/Player being resolved yet.
+    if (id == 3) {
+        bool ok = apply_unlimited_match_coins();
+        nlog("cheat 3 match_coins: applied=%d", ok ? 1 : 0);
+        return ok ? 1 : 0;
+    }
     if (!ensure_ready()) { nlog("cheat %d: not ready", id); return -1; }
     switch (id) {
         case 0: apply_no_ads(); return g_no_ads ? 1 : 0;
         case 1: apply_free_upgrades(); return g_free_upgrades ? 1 : 0;
         case 2: apply_pass_unlock(); return g_pass_unlocked ? 1 : 0;
-        case 3: apply_no_card_cost(); return g_no_card_cost ? 1 : 0;
         case 4: apply_free_spend(); return g_free_spend ? 1 : 0;
         default: return -2;
     }

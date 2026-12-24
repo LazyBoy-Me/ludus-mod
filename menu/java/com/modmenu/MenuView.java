@@ -91,7 +91,7 @@ public class MenuView extends FrameLayout {
     static final int CHEAT_NO_ADS = 0;
     static final int CHEAT_FREE_UPGRADES = 1;
     static final int CHEAT_PASS = 2;
-    static final int CHEAT_NO_CARD_COST = 3;
+    static final int CHEAT_UNLIMITED_MATCH_COINS = 3;
     static final int CHEAT_FREE_SPEND = 4;
 
     // resource types, mirrored in SharedLogic.Definitions.PlayerResources.ResourceType
@@ -157,6 +157,9 @@ public class MenuView extends FrameLayout {
         mode = settings.view();
         if (mode == VIEW_FULL && !settings.open()) mode = VIEW_MINI;
         applyMode(false);
+        if (settings.cheat(CHEAT_UNLIMITED_MATCH_COINS) && Native.boot()) {
+            Native.setCheatAsync(CHEAT_UNLIMITED_MATCH_COINS, true);
+        }
         ModLog.write("menu created mode=" + mode + " open=" + settings.open());
 
         postDelayed(ticker, 800);
@@ -225,7 +228,7 @@ public class MenuView extends FrameLayout {
         p.addView(toggleRow(c, "NO ADS", CHEAT_NO_ADS));
         p.addView(toggleRow(c, "FREE UPGRADES", CHEAT_FREE_UPGRADES));
         p.addView(toggleRow(c, "SEASON PASS", CHEAT_PASS));
-        p.addView(toggleRow(c, "NO CARD COST", CHEAT_NO_CARD_COST));
+        p.addView(toggleRow(c, "UNLIMITED MATCH COINS", CHEAT_UNLIMITED_MATCH_COINS));
         p.addView(toggleRow(c, "ZERO-COST SPEND", CHEAT_FREE_SPEND));
 
         p.addView(divider(c, dp(8)));
@@ -409,9 +412,14 @@ public class MenuView extends FrameLayout {
     }
 
     private void reapplyCheats() {
-        if (Native.state() != 2) return;
+        boolean gameReady = Native.state() == 2;
         for (int id = 0; id <= CHEAT_FREE_SPEND; id++) {
-            if (settings.cheat(id)) Native.setCheatAsync(id, true);
+            if (!settings.cheat(id)) continue;
+            // Match coins patches static il2cpp getters and works before the
+            // shared controller is resolved; the rest still wait for state 2.
+            if (id == CHEAT_UNLIMITED_MATCH_COINS || gameReady) {
+                Native.setCheatAsync(id, true);
+            }
         }
         appliedOnce = true;
     }
