@@ -30,6 +30,7 @@ public final class ModOverlay {
             detach();
 
             ModLog.write("attach begin " + activity.getClass().getName());
+            Native.bindUnityThread(activity);
             if (prefs == null) prefs = new MenuView.Prefs(activity);
             Native.boot();
             ModLog.write("attach prefs view=" + prefs.view() + " open=" + prefs.open()

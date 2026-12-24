@@ -47,14 +47,12 @@ public class MenuView extends FrameLayout {
 
         Prefs(Context c) {
             sp = c.getSharedPreferences("ludusmod", Context.MODE_PRIVATE);
-            // One-time reset after the startup-freeze fix: always start with the
-            // collapsed handle so nothing native runs while Unity is still loading.
-            if (sp.getInt("prefs_ver", 0) < 2) {
-                sp.edit().putInt("prefs_ver", 2)
-                        .putInt("view", VIEW_MINI)
-                        .putBoolean("open", false)
-                        .commit();
-            }
+            // Always boot collapsed: nothing native may run while Unity is
+            // still loading. Cheat toggles and handle position are kept.
+            sp.edit().putInt("prefs_ver", 3)
+                    .putInt("view", VIEW_MINI)
+                    .putBoolean("open", false)
+                    .apply();
         }
 
         public boolean cheat(int id) { return sp.getBoolean("cheat" + id, false); }

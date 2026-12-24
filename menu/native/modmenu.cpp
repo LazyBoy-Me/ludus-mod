@@ -85,6 +85,9 @@ std::string g_log_path;
 int g_log_fd = -1;
 bool g_booted = false;
 thread_local bool g_attached = false;
+thread_local bool g_on_unity_thread = false;
+uintptr_t g_mod_base = 0;
+uintptr_t g_il2cpp_base = 0;
 
 // crash diagnostics: write fatal signals straight into the menu log fd
 struct sigaction g_prev_segv, g_prev_abrt, g_prev_bus, g_prev_ill, g_prev_fpe;
@@ -99,7 +102,11 @@ void write_all(int fd, const char* s, size_t n) {
     }
 }
 
+volatile sig_atomic_t g_in_signal = 0;
+
 void fatal_signal_handler(int sig, siginfo_t* info, void* uctx) {
+    if (g_in_signal) _exit(128 + sig);
+    g_in_signal = 1;
     int fd = g_log_fd;
     if (fd >= 0) {
         uintptr_t pc = 0, lr = 0, sp = 0, fp = 0;
@@ -121,11 +128,18 @@ void fatal_signal_handler(int sig, siginfo_t* info, void* uctx) {
             fp = (uintptr_t)uc->uc_mcontext.arm_fp;
         }
 #endif
-        char buf[256];
+        auto off = [](uintptr_t addr, uintptr_t base) -> long {
+            if (base && addr >= base && (addr - base) < 0x30000000UL)
+                return (long)(addr - base);
+            return -1L;
+        };
+        char buf[384];
         int n = snprintf(buf, sizeof(buf),
-                "\n==== [native] FATAL SIGNAL %d code=%d addr=%p pc=%p lr=%p sp=%p fp=%p\n",
+                "\n==== [native] FATAL SIGNAL %d code=%d addr=%p pc=%p lr=%p sp=%p fp=%p pc_mod=0x%lx pc_il2cpp=0x%lx lr_mod=0x%lx lr_il2cpp=0x%lx\n",
                 sig, info ? info->si_code : 0, (void*)addr, (void*)pc,
-                (void*)lr, (void*)sp, (void*)fp);
+                (void*)lr, (void*)sp, (void*)fp,
+                off(pc, g_mod_base), off(pc, g_il2cpp_base),
+                off(lr, g_mod_base), off(lr, g_il2cpp_base));
         if (n > 0) {
             if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
             write_all(fd, buf, (size_t)n);
@@ -139,32 +153,45 @@ void fatal_signal_handler(int sig, siginfo_t* info, void* uctx) {
         case SIGILL:  prev = &g_prev_ill;  break;
         case SIGFPE:  prev = &g_prev_fpe;  break;
     }
-    if (prev && (prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
+    // Give crash reporters (Crashlytics) a chance to run, then make sure the
+    // process really dies instead of re-executing the faulting instruction.
+    if (prev && (prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction &&
+        prev->sa_sigaction != fatal_signal_handler) {
         prev->sa_sigaction(sig, info, uctx);
-        return;
-    }
-    if (prev && prev->sa_handler && prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN) {
+    } else if (prev && prev->sa_handler && prev->sa_handler != SIG_DFL &&
+               prev->sa_handler != SIG_IGN && prev->sa_handler != (void(*)(int))fatal_signal_handler) {
         prev->sa_handler(sig);
-        return;
     }
     signal(sig, SIG_DFL);
     raise(sig);
+    _exit(128 + sig);
 }
 
-void install_signal_handlers() {
-    // Re-install before every risky native call: Crashlytics/other libraries
-    // may replace handlers after our early ContentProvider-time install.
-    g_sig_installed = true;
+void install_one_signal(int sig, struct sigaction* prev) {
+    struct sigaction cur;
+    memset(&cur, 0, sizeof(cur));
+    if (sigaction(sig, nullptr, &cur) == 0) {
+        if ((cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == fatal_signal_handler) {
+            return; // already installed and chaining to the latest previous handler
+        }
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = fatal_signal_handler;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGSEGV, &sa, &g_prev_segv);
-    sigaction(SIGABRT, &sa, &g_prev_abrt);
-    sigaction(SIGBUS, &sa, &g_prev_bus);
-    sigaction(SIGILL, &sa, &g_prev_ill);
-    sigaction(SIGFPE, &sa, &g_prev_fpe);
+    sigaction(sig, &sa, prev);
+}
+
+void install_signal_handlers() {
+    // Re-install before risky native calls: Crashlytics/other libraries may
+    // replace handlers after our early ContentProvider-time install.
+    g_sig_installed = true;
+    install_one_signal(SIGSEGV, &g_prev_segv);
+    install_one_signal(SIGABRT, &g_prev_abrt);
+    install_one_signal(SIGBUS, &g_prev_bus);
+    install_one_signal(SIGILL, &g_prev_ill);
+    install_one_signal(SIGFPE, &g_prev_fpe);
 }
 
 // caches
@@ -217,6 +244,15 @@ bool load_api() {
     nlog("load_api: handle=%p", h);
     if (!h) return false;
     api.handle = h;
+    {
+        Dl_info di;
+        std::memset(&di, 0, sizeof(di));
+        if (dladdr((void*)&load_api, &di) && di.dli_fbase) g_mod_base = (uintptr_t)di.dli_fbase;
+        std::memset(&di, 0, sizeof(di));
+        void* dg = dlsym(h, "il2cpp_domain_get");
+        if (dg && dladdr(dg, &di) && di.dli_fbase) g_il2cpp_base = (uintptr_t)di.dli_fbase;
+        nlog("load_api: bases mod=%p il2cpp=%p", (void*)g_mod_base, (void*)g_il2cpp_base);
+    }
     bool all = true;
     all &= load_sym(h, "il2cpp_domain_get", &api.domain_get);
     all &= load_sym(h, "il2cpp_domain_get_assemblies", &api.domain_get_assemblies);
@@ -341,6 +377,11 @@ bool unbox_bool(Il2CppObject* o) {
 
 bool ensure_attached() {
     if (g_attached) return true;
+    if (g_on_unity_thread) {
+        g_attached = true;
+        nlog("attach: on UnityMain (no attach needed)");
+        return true;
+    }
     nlog("attach: begin (attach_fn=%d)", api.thread_attach ? 1 : 0);
     if (api.thread_attach && api.domain_get) {
         Il2CppDomain* d = api.domain_get();
@@ -577,6 +618,10 @@ bool ensure_ready() {
 } // namespace
 
 extern "C" {
+
+JNIEXPORT void JNICALL Java_com_modmenu_Native_nMarkUnityThread(JNIEnv*, jclass) {
+    g_on_unity_thread = true;
+}
 
 JNIEXPORT jboolean JNICALL Java_com_modmenu_Native_nInit(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lk(g_lock);
