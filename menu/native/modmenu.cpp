@@ -711,9 +711,15 @@ struct CoinHookSeen {
     void* self;
     int cls_id;
     uint32_t calls;
+    int last_valid;
+    int last_local;
+    int last_bot;
+    int32_t last_orig;
+    int32_t last_ret;
 };
-CoinHookSeen g_coin_seen[16];
+CoinHookSeen g_coin_seen[32];
 int g_coin_seen_n = 0;
+uint32_t g_coin_hook_logs = 0;
 
 int uid_string_len(const void* s) {
     if (!s) return -1;
@@ -875,22 +881,41 @@ int32_t spawn_points_hook_impl(void* self, int cls_id, int user_id_off,
                 break;
             }
         }
+        bool fresh = false;
+        bool changed = false;
+        if (found < 0 && g_coin_seen_n < 32) {
+            found = g_coin_seen_n++;
+            memset(&g_coin_seen[found], 0, sizeof(g_coin_seen[found]));
+            g_coin_seen[found].self = self;
+            g_coin_seen[found].cls_id = cls_id;
+            fresh = true;
+        }
         if (found >= 0) {
-            g_coin_seen[found].calls++;
-            calls = g_coin_seen[found].calls;
-            logit = (calls == 50 || calls == 500 || calls == 5000);
-        } else if (g_coin_seen_n < 16) {
-            g_coin_seen[g_coin_seen_n].self = self;
-            g_coin_seen[g_coin_seen_n].cls_id = cls_id;
-            g_coin_seen[g_coin_seen_n].calls = 1;
-            g_coin_seen_n++;
-            calls = 1;
-            logit = true;
+            CoinHookSeen& s = g_coin_seen[found];
+            s.calls++;
+            calls = s.calls;
+            if (!fresh) {
+                changed = (s.last_valid == 0 || s.last_local != (ci.local ? 1 : 0) ||
+                           s.last_bot != ci.bot || s.last_orig != original ||
+                           s.last_ret != ret);
+            }
+            if (fresh || changed || calls <= 10 || (calls % 200) == 0) {
+                if (g_coin_hook_logs < 160 || changed || (calls % 1000) == 0) {
+                    logit = true;
+                    g_coin_hook_logs++;
+                }
+            }
+            s.last_valid = 1;
+            s.last_local = ci.local ? 1 : 0;
+            s.last_bot = ci.bot;
+            s.last_orig = original;
+            s.last_ret = ret;
         } else {
-            static uint32_t overflow_logs = 0;
-            overflow_logs++;
-            calls = overflow_logs;
-            logit = overflow_logs <= 4;
+            // Table full: keep a sparse trace instead of going silent.
+            static uint32_t overflow_calls = 0;
+            overflow_calls++;
+            calls = overflow_calls;
+            logit = (overflow_calls <= 10 || (overflow_calls % 1000) == 0);
         }
     }
     if (logit) {
@@ -907,10 +932,10 @@ int32_t spawn_points_hook_impl(void* self, int cls_id, int user_id_off,
             uid_to_ascii((const uint16_t*)((const char*)ci.uid_str + 0x14),
                          ci.uid_len, self_txt, sizeof(self_txt));
         }
-        nlog("match_coins_hook: %s self=%p bot=%d self_uid=\"%s\" local_uid=\"%s\" "
-             "prop=%p orig=%d -> %s ret=%d calls=%u",
-             cls_name, self, ci.bot, self_txt, local_txt, prop, original,
-             verdict, ret, calls);
+        nlog("match_coins_hook: [%llu] %s self=%p bot=%d uid_len=%d self_uid=\"%s\" "
+             "local_uid=\"%s\" prop=%p orig=%d -> %s ret=%d calls=%u",
+             (unsigned long long)mono_ms(), cls_name, self, ci.bot, ci.uid_len,
+             self_txt, local_txt, prop, original, verdict, ret, calls);
     }
     return ret;
 }
@@ -971,6 +996,565 @@ bool patch_spawn_points_hook(const char* cls_name, const char* tag,
              tag, back[0], back[1], target, user_id_off, bot_off, prop_off);
     }
     return ok;
+}
+
+// ------------------------------------------------------ mod-15 diagnostics
+// Temporary tracing trampolines for the battle action/state/reload pipeline.
+// Every hook verifies the live method RVA and its first 4 instructions before
+// patching, logs to menu.log, then replays those 4 instructions and jumps back
+// to method+0x10. No game behavior is changed by these hooks.
+
+extern "C" {
+uintptr_t g_diag_page_c8fd000 = 0;
+uintptr_t g_diag_page_c904000 = 0;
+uintptr_t g_diag_page_c90a000 = 0;
+uintptr_t g_diag_resume_try_update = 0;
+uintptr_t g_diag_resume_update = 0;
+uintptr_t g_diag_resume_msg_recv = 0;
+uintptr_t g_diag_resume_process_action = 0;
+uintptr_t g_diag_resume_send_validated = 0;
+uintptr_t g_diag_resume_apply_action = 0;
+uintptr_t g_diag_resume_battle_fatal = 0;
+uintptr_t g_diag_resume_reconnect_ui = 0;
+uintptr_t g_diag_resume_init_socket = 0;
+uintptr_t g_diag_resume_enough_sp = 0;
+uintptr_t g_diag_resume_loader_reload = 0;
+uintptr_t g_diag_resume_loader_reload_update = 0;
+uintptr_t g_diag_resume_userinfo_set_sp = 0;
+uintptr_t g_diag_resume_tour_set_sp = 0;
+}
+
+#define DIAG_SAVE_ARGS() \
+    "stp x29, x30, [sp, #-0x10]!\n" \
+    "mov x29, sp\n" \
+    "stp x0, x1, [sp, #-0x10]!\n" \
+    "stp x2, x3, [sp, #-0x10]!\n" \
+    "stp x4, x5, [sp, #-0x10]!\n" \
+    "stp x6, x7, [sp, #-0x10]!\n" \
+    "stp x8, x9, [sp, #-0x10]!\n"
+#define DIAG_RESTORE_ARGS() \
+    "ldp x8, x9, [sp], #0x10\n" \
+    "ldp x6, x7, [sp], #0x10\n" \
+    "ldp x4, x5, [sp], #0x10\n" \
+    "ldp x2, x3, [sp], #0x10\n" \
+    "ldp x0, x1, [sp], #0x10\n" \
+    "ldp x29, x30, [sp], #0x10\n"
+#define DIAG_LOAD_GLOBAL(reg, sym) \
+    "adrp " reg ", :got:" #sym "\n" \
+    "ldr " reg ", [" reg ", #:got_lo12:" #sym "]\n" \
+    "ldr " reg ", [" reg "]\n"
+#define DIAG_JUMP(sym) \
+    DIAG_LOAD_GLOBAL("x16", sym) \
+    "br x16\n"
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_try_update_state() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_try_update\n"
+        DIAG_RESTORE_ARGS()
+        "str x30, [sp, #-0x40]!\n"
+        "stp x24, x23, [sp, #0x10]\n"
+        "stp x22, x21, [sp, #0x20]\n"
+        "stp x20, x19, [sp, #0x30]\n"
+        DIAG_JUMP(g_diag_resume_try_update)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_update_state() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_update\n"
+        DIAG_RESTORE_ARGS()
+        "stp x30, x23, [sp, #-0x30]!\n"
+        "stp x22, x21, [sp, #0x10]\n"
+        "stp x20, x19, [sp, #0x20]\n"
+        DIAG_LOAD_GLOBAL("x16", g_diag_page_c8fd000)
+        "mov x19, x16\n"
+        DIAG_JUMP(g_diag_resume_update)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_message_received() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_msg_recv\n"
+        DIAG_RESTORE_ARGS()
+        "sub sp, sp, #0x30\n"
+        "stp x30, x21, [sp, #0x10]\n"
+        "stp x20, x19, [sp, #0x20]\n"
+        DIAG_LOAD_GLOBAL("x16", g_diag_page_c8fd000)
+        "mov x21, x16\n"
+        DIAG_JUMP(g_diag_resume_msg_recv)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_process_action() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_process_action\n"
+        DIAG_RESTORE_ARGS()
+        "str x30, [sp, #-0x40]!\n"
+        "stp x24, x23, [sp, #0x10]\n"
+        "stp x22, x21, [sp, #0x20]\n"
+        "stp x20, x19, [sp, #0x30]\n"
+        DIAG_JUMP(g_diag_resume_process_action)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_send_validated() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_send_validated\n"
+        DIAG_RESTORE_ARGS()
+        "sub sp, sp, #0x40\n"
+        "stp x30, x23, [sp, #0x10]\n"
+        "stp x22, x21, [sp, #0x20]\n"
+        "stp x20, x19, [sp, #0x30]\n"
+        DIAG_JUMP(g_diag_resume_send_validated)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_apply_action() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_apply_action\n"
+        DIAG_RESTORE_ARGS()
+        "sub sp, sp, #0x50\n"
+        "str x30, [sp, #0x20]\n"
+        "stp x22, x21, [sp, #0x30]\n"
+        "stp x20, x19, [sp, #0x40]\n"
+        DIAG_JUMP(g_diag_resume_apply_action)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_battle_fatal() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_battle_fatal\n"
+        DIAG_RESTORE_ARGS()
+        "stp x30, x23, [sp, #-0x30]!\n"
+        "stp x22, x21, [sp, #0x10]\n"
+        "stp x20, x19, [sp, #0x20]\n"
+        DIAG_LOAD_GLOBAL("x16", g_diag_page_c8fd000)
+        "mov x22, x16\n"
+        DIAG_JUMP(g_diag_resume_battle_fatal)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_reconnect_ui() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_reconnect_ui\n"
+        DIAG_RESTORE_ARGS()
+        "stp x30, x21, [sp, #-0x20]!\n"
+        "stp x20, x19, [sp, #0x10]\n"
+        DIAG_LOAD_GLOBAL("x16", g_diag_page_c8fd000)
+        "mov x20, x16\n"
+        "mov x19, x0\n"
+        DIAG_JUMP(g_diag_resume_reconnect_ui)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_init_socket() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_init_socket\n"
+        DIAG_RESTORE_ARGS()
+        "sub sp, sp, #0x80\n"
+        "str x30, [sp, #0x20]\n"
+        "stp x28, x27, [sp, #0x30]\n"
+        "stp x26, x25, [sp, #0x40]\n"
+        DIAG_JUMP(g_diag_resume_init_socket)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_enough_sp() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_enough_sp\n"
+        DIAG_RESTORE_ARGS()
+        "sub sp, sp, #0x70\n"
+        "str x30, [sp, #0x40]\n"
+        "stp x22, x21, [sp, #0x50]\n"
+        "stp x20, x19, [sp, #0x60]\n"
+        DIAG_JUMP(g_diag_resume_enough_sp)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_loader_reload() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_loader_reload\n"
+        DIAG_RESTORE_ARGS()
+        "sub sp, sp, #0x40\n"
+        "stp x30, x23, [sp, #0x10]\n"
+        "stp x22, x21, [sp, #0x20]\n"
+        "stp x20, x19, [sp, #0x30]\n"
+        DIAG_JUMP(g_diag_resume_loader_reload)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_loader_reload_update() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_loader_reload_update\n"
+        DIAG_RESTORE_ARGS()
+        "str x30, [sp, #-0x30]!\n"
+        "stp x22, x21, [sp, #0x10]\n"
+        "stp x20, x19, [sp, #0x20]\n"
+        DIAG_LOAD_GLOBAL("x16", g_diag_page_c904000)
+        "mov x20, x16\n"
+        DIAG_JUMP(g_diag_resume_loader_reload_update)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_userinfo_set_sp() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_userinfo_set_sp\n"
+        DIAG_RESTORE_ARGS()
+        "stp x30, x21, [sp, #-0x20]!\n"
+        "stp x20, x19, [sp, #0x10]\n"
+        DIAG_LOAD_GLOBAL("x16", g_diag_page_c90a000)
+        "mov x21, x16\n"
+        "mov w19, w1\n"
+        DIAG_JUMP(g_diag_resume_userinfo_set_sp)
+    );
+}
+
+extern "C" __attribute__((naked, noinline)) void hook_diag_tour_set_sp() {
+    asm volatile(
+        DIAG_SAVE_ARGS()
+        "bl diag_log_tour_set_sp\n"
+        DIAG_RESTORE_ARGS()
+        "stp x30, x21, [sp, #-0x20]!\n"
+        "stp x20, x19, [sp, #0x10]\n"
+        DIAG_LOAD_GLOBAL("x16", g_diag_page_c90a000)
+        "mov x21, x16\n"
+        "mov w19, w1\n"
+        DIAG_JUMP(g_diag_resume_tour_set_sp)
+    );
+}
+
+// --- diagnostic logger helpers (normal C++, called from the trampolines)
+
+struct DiagCounter {
+    uint32_t n = 0;
+    uint32_t logged = 0;
+};
+
+bool diag_should_log(DiagCounter& c, uint32_t first, uint32_t every,
+                     uint32_t max_logs = 240) {
+    c.n++;
+    if (c.logged >= max_logs) return false;
+    if (c.logged < first) { c.logged++; return true; }
+    if (every && (c.n % every) == 0) { c.logged++; return true; }
+    return false;
+}
+
+void diag_cs_string(void* s, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!s) { snprintf(out, cap, "<null>"); return; }
+    int len = uid_string_len(s);
+    if (len <= 0 || len > 512) { snprintf(out, cap, "<len=%d>", len); return; }
+    uid_to_ascii((const uint16_t*)((const char*)s + 0x14), len, out, cap);
+}
+
+void diag_action_desc(void* action, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!action) { snprintf(out, cap, "<null>"); return; }
+    char type[80];
+    void* ts = *(void**)((char*)action + 0x18);
+    diag_cs_string(ts, type, sizeof(type));
+    int32_t uid = *(int32_t*)((char*)action + 0x38);
+    snprintf(out, cap, "type=\"%s\" id=%d", type, uid);
+}
+
+DiagCounter g_dc_try_update, g_dc_update, g_dc_msg_recv, g_dc_process_action,
+            g_dc_send_validated, g_dc_apply_action, g_dc_battle_fatal,
+            g_dc_reconnect_ui, g_dc_init_socket, g_dc_enough_sp,
+            g_dc_loader_reload, g_dc_loader_reload_update,
+            g_dc_userinfo_set_sp, g_dc_tour_set_sp;
+
+extern "C" void diag_log_try_update(void* self, void* a1, void* a2) {
+    (void)a1; (void)a2;
+    if (!diag_should_log(g_dc_try_update, 80, 20)) return;
+    nlog("diag: [%llu] TryUpdateState self=%p n=%u",
+         (unsigned long long)mono_ms(), self, g_dc_try_update.n);
+}
+
+extern "C" void diag_log_update(void* self, void* a1, void* a2) {
+    (void)a1; (void)a2;
+    if (!diag_should_log(g_dc_update, 80, 20)) return;
+    nlog("diag: [%llu] BattleStateUpdater.UpdateState self=%p n=%u",
+         (unsigned long long)mono_ms(), self, g_dc_update.n);
+}
+
+extern "C" void diag_log_msg_recv(void* ctrl, void* msg, void* a2) {
+    (void)a2;
+    if (!diag_should_log(g_dc_msg_recv, 160, 5)) return;
+    char action[220];
+    action[0] = 0;
+    if (msg) diag_cs_string(*(void**)((char*)msg + 0x10), action, sizeof(action));
+    nlog("diag: [%llu] MessageReceived ctrl=%p msg=%p action=\"%s\" n=%u",
+         (unsigned long long)mono_ms(), ctrl, msg, action, g_dc_msg_recv.n);
+}
+
+extern "C" void diag_log_process_action(void* ctrl, void* action, void* a2) {
+    (void)a2;
+    if (!diag_should_log(g_dc_process_action, 160, 25)) return;
+    char desc[128];
+    diag_action_desc(action, desc, sizeof(desc));
+    nlog("diag: [%llu] ProcessAction ctrl=%p action=%p %s n=%u",
+         (unsigned long long)mono_ms(), ctrl, action, desc, g_dc_process_action.n);
+}
+
+extern "C" void diag_log_send_validated(void* ctrl, void* action, void* a2) {
+    (void)a2;
+    if (!diag_should_log(g_dc_send_validated, 160, 25)) return;
+    char desc[128];
+    diag_action_desc(action, desc, sizeof(desc));
+    nlog("diag: [%llu] SendValidatedAction ctrl=%p action=%p %s n=%u",
+         (unsigned long long)mono_ms(), ctrl, action, desc, g_dc_send_validated.n);
+}
+
+extern "C" void diag_log_apply_action(void* ctrl, void* action, void* api) {
+    if (!diag_should_log(g_dc_apply_action, 160, 5)) return;
+    char desc[128];
+    diag_action_desc(action, desc, sizeof(desc));
+    char api_txt[96];
+    diag_cs_string(api, api_txt, sizeof(api_txt));
+    nlog("diag: [%llu] ApplyAction ctrl=%p action=%p api=\"%s\" %s n=%u",
+         (unsigned long long)mono_ms(), ctrl, action, api_txt, desc,
+         g_dc_apply_action.n);
+}
+
+extern "C" void diag_log_battle_fatal(void* self, void* reason, void* a2) {
+    (void)a2;
+    if (!diag_should_log(g_dc_battle_fatal, 60, 5)) return;
+    char txt[128];
+    diag_cs_string(reason, txt, sizeof(txt));
+    nlog("diag: [%llu] BattleFatal self=%p reason=\"%s\" n=%u",
+         (unsigned long long)mono_ms(), self, txt, g_dc_battle_fatal.n);
+}
+
+extern "C" void diag_log_reconnect_ui(void* self, void* a1, void* a2) {
+    (void)a1; (void)a2;
+    if (!diag_should_log(g_dc_reconnect_ui, 60, 5)) return;
+    nlog("diag: [%llu] TryShowBattleReconnectUi self=%p n=%u",
+         (unsigned long long)mono_ms(), self, g_dc_reconnect_ui.n);
+}
+
+extern "C" void diag_log_init_socket(void* self, void* resp, void* compat) {
+    if (!diag_should_log(g_dc_init_socket, 80, 10)) return;
+    nlog("diag: [%llu] InitBattleSocket ctrl=%p resp=%p compat=%p n=%u",
+         (unsigned long long)mono_ms(), self, resp, compat, g_dc_init_socket.n);
+}
+
+extern "C" void diag_log_enough_sp(void* self, void* player_id, void* a2) {
+    (void)a2;
+    if (!diag_should_log(g_dc_enough_sp, 160, 5)) return;
+    char pid[128];
+    diag_cs_string(player_id, pid, sizeof(pid));
+    nlog("diag: [%llu] IsEnoughSpawnPoints self=%p playerId=\"%s\" n=%u",
+         (unsigned long long)mono_ms(), self, pid, g_dc_enough_sp.n);
+}
+
+extern "C" void diag_log_loader_reload(void* self, void* a1, void* a2) {
+    (void)a1; (void)a2;
+    if (!diag_should_log(g_dc_loader_reload, 80, 5)) return;
+    nlog("diag: [%llu] Loader.Reload self=%p n=%u",
+         (unsigned long long)mono_ms(), self, g_dc_loader_reload.n);
+}
+
+extern "C" void diag_log_loader_reload_update(void* self, void* a1, void* a2) {
+    (void)a1; (void)a2;
+    if (!diag_should_log(g_dc_loader_reload_update, 80, 5)) return;
+    nlog("diag: [%llu] Loader.ReloadOnUpdate self=%p n=%u",
+         (unsigned long long)mono_ms(), self, g_dc_loader_reload_update.n);
+}
+
+void diag_log_set_sp_common(const char* cls_name, void* self, int value,
+                            int user_id_off, int bot_off, int prop_off,
+                            DiagCounter& dc) {
+    if (!diag_should_log(dc, 100, 25)) return;
+    CoinSelfInfo ci;
+    coin_check_self(self, user_id_off, bot_off, &ci);
+    void* prop = self ? *(void**)((char*)self + prop_off) : nullptr;
+    int32_t old = prop ? *(int32_t*)((char*)prop + 0x18) : -1;
+    char self_txt[kMaxUidChars + 1];
+    self_txt[0] = 0;
+    if (ci.uid_str && ci.uid_len > 0) {
+        uid_to_ascii((const uint16_t*)((const char*)ci.uid_str + 0x14),
+                     ci.uid_len, self_txt, sizeof(self_txt));
+    }
+    nlog("diag: [%llu] %s.set_SpawnPoints self=%p value=%d old_prop=%d bot=%d "
+         "self_uid=\"%s\" local=%d n=%u",
+         (unsigned long long)mono_ms(), cls_name, self, value, old, ci.bot,
+         self_txt, ci.local ? 1 : 0, dc.n);
+}
+
+extern "C" void diag_log_userinfo_set_sp(void* self, int value, void* a2) {
+    (void)a2;
+    diag_log_set_sp_common("UserInfo", self, value, 0x1B0, 0x218, 0x240,
+                           g_dc_userinfo_set_sp);
+}
+
+extern "C" void diag_log_tour_set_sp(void* self, int value, void* a2) {
+    (void)a2;
+    diag_log_set_sp_common("TournamentUserInfo", self, value, 0x250, 0x2B8, 0x2E0,
+                           g_dc_tour_set_sp);
+}
+
+bool patch_diag_entry(const char* tag, const char* ns, const char* cls,
+                      const char* method, int argc, uintptr_t expect_rva,
+                      const uint32_t expect[4], void* target, uintptr_t* resume_slot) {
+    Il2CppClass* k = find_class(ns, cls);
+    if (!k) { nlog("diag_hook: %s class %s.%s missing", tag, ns, cls); return false; }
+    void* fn = follow_thunks(k, method, argc);
+    if (!fn) { nlog("diag_hook: %s method %s/%d missing", tag, method, argc); return false; }
+    uintptr_t rva = g_il2cpp_base ? (uintptr_t)fn - g_il2cpp_base : 0;
+    uint32_t cur[4] = { 0, 0, 0, 0 };
+    memcpy(cur, fn, sizeof(cur));
+    nlog("diag_hook: %s fn=%p rva=0x%lx cur=%08x %08x %08x %08x expect_rva=0x%lx",
+         tag, fn, (unsigned long)rva, cur[0], cur[1], cur[2], cur[3],
+         (unsigned long)expect_rva);
+    if (rva != expect_rva) {
+        nlog("diag_hook: %s rva mismatch -> skip", tag);
+        return false;
+    }
+    struct {
+        uint32_t ldr_x16_pc8;
+        uint32_t br_x16;
+        uint64_t addr;
+    } __attribute__((packed)) stub;
+    stub.ldr_x16_pc8 = 0x58000050u;
+    stub.br_x16 = 0xD61F0200u;
+    stub.addr = (uint64_t)(uintptr_t)target;
+    if (cur[0] == stub.ldr_x16_pc8 && cur[1] == stub.br_x16 &&
+        memcmp(&cur[2], &stub.addr, sizeof(stub.addr)) == 0) {
+        nlog("diag_hook: %s already installed -> %p", tag, target);
+        return true;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (cur[i] != expect[i]) {
+            nlog("diag_hook: %s insn[%d] mismatch cur=%08x expect=%08x -> skip",
+                 tag, i, cur[i], expect[i]);
+            return false;
+        }
+    }
+    *resume_slot = (uintptr_t)fn + 16;
+    char label[128];
+    snprintf(label, sizeof(label), "diag_hook:%s", tag);
+    bool ok = write_exec_bytes(fn, &stub, sizeof(stub), label);
+    nlog("diag_hook: %s installed=%d target=%p resume=%p",
+         tag, ok ? 1 : 0, target, (void*)*resume_slot);
+    return ok;
+}
+
+bool g_diag_hooks_attempted = false;
+
+void apply_diag_hooks() {
+    if (g_diag_hooks_attempted) return;
+    if (!api.ok) load_api();
+    if (!api.ok || !g_il2cpp_base) {
+        nlog("diag_hook: api/base not ready (api=%d base=%p)", api.ok ? 1 : 0,
+             (void*)g_il2cpp_base);
+        return;
+    }
+    g_diag_hooks_attempted = true;
+    g_diag_page_c8fd000 = g_il2cpp_base + 0xC8FD000UL;
+    g_diag_page_c904000 = g_il2cpp_base + 0xC904000UL;
+    g_diag_page_c90a000 = g_il2cpp_base + 0xC90A000UL;
+    int ok = 0, total = 0;
+
+    {
+        static const uint32_t w[4] = { 0xf81c0ffe, 0xa9015ff8, 0xa90257f6, 0xa9034ff4 };
+        total++; ok += patch_diag_entry("TryUpdateState", "Meta.Implementation.BattleStateRequesting",
+            "BattleStateUpdater", "TryUpdateState", 0, 0x5504C4CUL, w,
+            (void*)&hook_diag_try_update_state, &g_diag_resume_try_update) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xa9bd5ffe, 0xa90157f6, 0xa9024ff4, 0x90039f93 };
+        total++; ok += patch_diag_entry("UpdateState", "Meta.Implementation.BattleStateRequesting",
+            "BattleStateUpdater", "UpdateState", 0, 0x550D8D0UL, w,
+            (void*)&hook_diag_update_state, &g_diag_resume_update) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xd100c3ff, 0xa90157fe, 0xa9024ff4, 0x90039fd5 };
+        total++; ok += patch_diag_entry("MessageReceived", "Meta.Implementation",
+            "MergeGameController", "MessageReceived", 1, 0x5505A14UL, w,
+            (void*)&hook_diag_message_received, &g_diag_resume_msg_recv) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xf81c0ffe, 0xa9015ff8, 0xa90257f6, 0xa9034ff4 };
+        total++; ok += patch_diag_entry("ProcessAction", "Meta.Implementation",
+            "MergeGameController", "ProcessAction", 1, 0x5507360UL, w,
+            (void*)&hook_diag_process_action, &g_diag_resume_process_action) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xd10103ff, 0xa9015ffe, 0xa90257f6, 0xa9034ff4 };
+        total++; ok += patch_diag_entry("SendValidatedAction", "Meta.Implementation",
+            "MergeGameController", "SendValidatedAction", 1, 0x5507A1CUL, w,
+            (void*)&hook_diag_send_validated, &g_diag_resume_send_validated) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xd10143ff, 0xf90013fe, 0xa90357f6, 0xa9044ff4 };
+        total++; ok += patch_diag_entry("ApplyAction", "Meta.Implementation",
+            "MergeGameController", "ApplyAction", 2, 0x5505FB4UL, w,
+            (void*)&hook_diag_apply_action, &g_diag_resume_apply_action) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xa9bd5ffe, 0xa90157f6, 0xa9024ff4, 0xd0039fb6 };
+        total++; ok += patch_diag_entry("BattleFatal", "Meta.Implementation",
+            "MergeGameController", "BattleFatal", 1, 0x5507060UL, w,
+            (void*)&hook_diag_battle_fatal, &g_diag_resume_battle_fatal) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xa9be57fe, 0xa9014ff4, 0xf0039fb4, 0xaa0003f3 };
+        total++; ok += patch_diag_entry("TryShowBattleReconnectUi", "Meta.Implementation",
+            "MergeGameController", "TryShowBattleReconnectUi", 0, 0x5506F08UL, w,
+            (void*)&hook_diag_reconnect_ui, &g_diag_resume_reconnect_ui) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xd10203ff, 0xf90013fe, 0xa9036ffc, 0xa90467fa };
+        total++; ok += patch_diag_entry("InitBattleSocket", "Meta.Implementation",
+            "MergeGameController", "InitBattleSocket", 2, 0x5505388UL, w,
+            (void*)&hook_diag_init_socket, &g_diag_resume_init_socket) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xd101c3ff, 0xf90023fe, 0xa90557f6, 0xa9064ff4 };
+        total++; ok += patch_diag_entry("IsEnoughSpawnPoints", "SharedLogic.Requests.MergeGame",
+            "BattleField", "IsEnoughSpawnPoints", 1, 0x6A06198UL, w,
+            (void*)&hook_diag_enough_sp, &g_diag_resume_enough_sp) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xd10103ff, 0xa9015ffe, 0xa90257f6, 0xa9034ff4 };
+        total++; ok += patch_diag_entry("Loader.Reload", "Core",
+            "Loader", "Reload", 0, 0x612AF64UL, w,
+            (void*)&hook_diag_loader_reload, &g_diag_resume_loader_reload) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xf81d0ffe, 0xa90157f6, 0xa9024ff4, 0xb0033ed4 };
+        total++; ok += patch_diag_entry("Loader.ReloadOnUpdate", "Core",
+            "Loader", "ReloadOnUpdate", 0, 0x612B2E8UL, w,
+            (void*)&hook_diag_loader_reload_update, &g_diag_resume_loader_reload_update) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xa9be57fe, 0xa9014ff4, 0xb002ee15, 0x2a0103f3 };
+        total++; ok += patch_diag_entry("UserInfo.set_SpawnPoints",
+            "SharedLogic.MergeGame.Models.Implementation", "UserInfo",
+            "set_SpawnPoints", 1, 0x6B49DE0UL, w,
+            (void*)&hook_diag_userinfo_set_sp, &g_diag_resume_userinfo_set_sp) ? 1 : 0;
+    }
+    {
+        static const uint32_t w[4] = { 0xa9be57fe, 0xa9014ff4, 0xf002ee35, 0x2a0103f3 };
+        total++; ok += patch_diag_entry("TournamentUserInfo.set_SpawnPoints",
+            "SharedLogic.MergeGame.Models.Implementation", "TournamentUserInfo",
+            "set_SpawnPoints", 1, 0x6B434E4UL, w,
+            (void*)&hook_diag_tour_set_sp, &g_diag_resume_tour_set_sp) ? 1 : 0;
+    }
+    nlog("diag_hook: applied=%d/%d", ok, total);
 }
 
 void apply_no_ads() {
@@ -1301,6 +1885,7 @@ JNIEXPORT jstring JNICALL Java_com_modmenu_Native_nDiag(JNIEnv* env, jclass) {
 
 JNIEXPORT void JNICALL Java_com_modmenu_Native_nMaintain(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lk(g_lock);
+    if (!g_diag_hooks_attempted) apply_diag_hooks();
     if (g_unlimited_match_coins) refresh_local_user_id(false);
     maintain_resources();
 }
@@ -1355,6 +1940,7 @@ JNIEXPORT jint JNICALL Java_com_modmenu_Native_nSetCheat(JNIEnv*, jclass, jint i
     // it does not depend on SharedController/Player being resolved yet.
     if (id == 3) {
         bool ok = apply_unlimited_match_coins();
+        apply_diag_hooks();
         nlog("cheat 3 match_coins: applied=%d", ok ? 1 : 0);
         return ok ? 1 : 0;
     }
