@@ -415,8 +415,8 @@ public class MenuView extends FrameLayout {
         boolean gameReady = Native.state() == 2;
         for (int id = 0; id <= CHEAT_FREE_SPEND; id++) {
             if (!settings.cheat(id)) continue;
-            // Match coins patches static il2cpp getters and works before the
-            // shared controller is resolved; the rest still wait for state 2.
+            // Match coins hooks the concrete UserInfo getters and works
+            // before the shared controller is resolved; the rest still wait.
             if (id == CHEAT_UNLIMITED_MATCH_COINS || gameReady) {
                 Native.setCheatAsync(id, true);
             }

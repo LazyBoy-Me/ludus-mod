@@ -220,9 +220,6 @@ bool g_free_upgrades = false;
 bool g_pass_unlocked = false;
 bool g_unlimited_match_coins = false;
 bool g_free_spend = false;
-bool g_reload_protection = false;
-bool g_local_action_bypass = false;
-bool g_bypass_wait_logged = false;
 
 void nlog(const char* fmt, ...) {
     char buf[1024];
@@ -669,26 +666,6 @@ bool patch_method(Il2CppClass* k, const char* name, int argc, uint32_t w0, uint3
     return write_exec_bytes(fn, insns, sizeof(insns), label);
 }
 
-// Replaces the method entry with an absolute jump to target (via x16):
-//   ldr x16, #8 ; br x16 ; .quad target
-// 16 bytes total; only used on methods whose entry is at least that long.
-bool patch_method_jump(Il2CppClass* k, const char* name, int argc, void* target) {
-    void* fn = follow_thunks(k, name, argc);
-    if (!fn) return false;
-    struct {
-        uint32_t ldr_x16_pc8; // 0x58000050 = ldr x16, [pc, #8]
-        uint32_t br_x16;      // 0xD61F0200 = br x16
-        uint64_t addr;
-    } __attribute__((packed)) stub;
-    stub.ldr_x16_pc8 = 0x58000050u;
-    stub.br_x16 = 0xD61F0200u;
-    stub.addr = (uint64_t)(uintptr_t)target;
-    char label[192];
-    snprintf(label, sizeof(label), "%s/%d->hook", name, argc);
-    nlog("hook: %s/%d fn=%p -> %p", name, argc, fn, target);
-    return write_exec_bytes(fn, &stub, sizeof(stub), label);
-}
-
 bool patch_bool(Il2CppClass* k, const char* name, int argc, bool value) {
     return patch_method(k, name, argc, value ? 0x52800020u : 0x52800000u, 0xD65F03C0u);
 }
@@ -702,181 +679,298 @@ bool patch_void_noop(Il2CppClass* k, const char* name, int argc) {
     return patch_method(k, name, argc, 0xD65F03C0u, 0xD65F03C0u);
 }
 
-// Patches a get_SpawnPoints override to return 65535 on every call. The in-match
-// spawn path reads/writes SpawnPoints through BaseUserInfo virtual slots 44/45
-// (UnitsHelper.AddUnitToRandomPlace) and validates through slot 44
-// (BattleField.IsEnoughSpawnPoints), so the getter is the single choke point.
-// 65535 fits in a single movz, keeping the patch to 8 bytes; the base getter is
-// itself only 8 bytes long right before set_SpawnPoints, so a 3-insn constant
-// load would clobber the setter.
-bool patch_spawn_points_getter(const char* ns, const char* cls, const char* tag,
-                               uintptr_t expect_rva, uint32_t expect0, uint32_t expect1) {
-    Il2CppClass* k = find_class(ns, cls);
+// ------------------------------------------ unlimited in-match spawn coins
+// SpawnPoints is read through the virtual getter overridden by the concrete
+// battle user models:
+//   BaseUserInfo.get_SpawnPoints         0x6B31AE0  (ldr w0,[x0,#0x84]; ret)
+//   UserInfo.get_SpawnPoints             0x6B49D98  (SignalProp at +0x240)
+//   TournamentUserInfo.get_SpawnPoints   0x6B4349C  (SignalProp at +0x2E0)
+// Only the two concrete overrides are replaced, with C++ hooks that return
+// 65535 solely for the local player's instance and otherwise reproduce the
+// original getter (read SignalProp<int>.Value at prop+0x18). BaseUserInfo is
+// deliberately left untouched: its 8-byte getter sits directly before its
+// setter and cannot hold a 16-byte jump, and patching it globally would also
+// affect any other BaseUserInfo-based instance.
+//
+// Local identity = concrete model's UserIdProp (string at prop+0x18) equals
+// the authenticated local user id, and BotProp is not true. Local id is read
+// from SharedController._processing (ProcessingManager.UserId) or
+// Initialization.Config.Instance.State.UserAuthInfo.UserId. If local id is
+// unresolved, the original value is returned (never 65535 blindly).
+constexpr int kUnlimitedSpawnPoints = 65535;
+constexpr int kMaxUidChars = 128;
+
+std::mutex g_uid_lock;
+uint16_t g_local_uid[kMaxUidChars];
+int g_local_uid_len = 0;
+uint64_t g_uid_last_check_ms = 0;
+uint64_t g_uid_wait_log_ms = 0;
+
+std::mutex g_coin_log_lock;
+struct CoinHookSeen {
+    void* self;
+    int cls_id;
+    uint32_t calls;
+};
+CoinHookSeen g_coin_seen[16];
+int g_coin_seen_n = 0;
+
+int uid_string_len(const void* s) {
+    if (!s) return -1;
+    int len = *(const int32_t*)((const char*)s + 0x10);
+    if (len < 0 || len > 4096) return -1;
+    return len;
+}
+
+void uid_to_ascii(const uint16_t* u, int len, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t j = 0;
+    if (!u || len <= 0) { out[0] = 0; return; }
+    for (int i = 0; i < len && j + 1 < cap; i++) {
+        uint16_t c = u[i];
+        out[j++] = (c >= 0x20 && c < 0x7F) ? (char)c : '?';
+    }
+    out[j] = 0;
+}
+
+// Reads IL2CPP string layout: length int32 at +0x10, UTF-16 chars at +0x14.
+bool read_uid_string(void* s, uint16_t* out, int* out_len) {
+    if (!s || !out || !out_len) return false;
+    int len = uid_string_len(s);
+    if (len <= 0) return false;
+    if (len > kMaxUidChars) len = kMaxUidChars;
+    memcpy(out, (const char*)s + 0x14, (size_t)len * 2);
+    *out_len = len;
+    return true;
+}
+
+bool has_local_uid() {
+    std::lock_guard<std::mutex> lk(g_uid_lock);
+    return g_local_uid_len > 0;
+}
+
+// Resolve/caches the local player's UserId. Safe to call from the Unity main
+// thread; hooks themselves only read the cached UTF-16 copy under a mutex.
+bool refresh_local_user_id(bool force) {
+    if (!api.ok) load_api();
+    if (!api.ok) return false;
+    uint64_t now = mono_ms();
+    bool have = has_local_uid();
+    uint64_t interval = have ? 10000ULL : 500ULL;
+    if (!force && now - g_uid_last_check_ms < interval) return have;
+    g_uid_last_check_ms = now;
+
+    uint16_t uid[kMaxUidChars];
+    int uid_len = 0;
+    const char* source = nullptr;
+
+    // 1) Initialization.Config.Instance.UserAuthInfo.UserId (safe static
+    //    config; invoke the property so lazy _state creation still runs).
+    if (ensure_attached()) {
+        Il2CppClass* cfg_k = find_class("Initialization", "Config");
+        Il2CppMethodInfo* gi = cfg_k ? find_method(cfg_k, "get_Instance", 0) : nullptr;
+        Il2CppObject* cfg = gi ? invoke(gi, nullptr, nullptr, "Config.get_Instance") : nullptr;
+        Il2CppMethodInfo* ga = (cfg && cfg_k) ? find_method(cfg_k, "get_UserAuthInfo", 0) : nullptr;
+        Il2CppObject* auth = ga ? invoke(ga, cfg, nullptr, "Config.get_UserAuthInfo") : nullptr;
+        void* s = auth ? *(void**)((char*)auth + 0x10) : nullptr;
+        if (read_uid_string(s, uid, &uid_len)) source = "config";
+    }
+
+    // 2) Fallback: SharedController._processing (+0x40) -> ProcessingManager.UserId (+0x50).
+    //    Re-resolve first so a stale cached controller pointer is never dereferenced.
+    if (!source && ensure_attached()) {
+        resolve_game(false);
+        void* ctrl = g_controller;
+        if (ctrl) {
+            void* pm = *(void**)((char*)ctrl + 0x40);
+            void* s = pm ? *(void**)((char*)pm + 0x50) : nullptr;
+            if (read_uid_string(s, uid, &uid_len)) source = "processing";
+        }
+    }
+
+    if (!source) {
+        if (force || (have == false && now - g_uid_wait_log_ms > 10000)) {
+            g_uid_wait_log_ms = now;
+            nlog("match_coins: local uid not ready yet (will retry)");
+        }
+        return have;
+    }
+
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(g_uid_lock);
+        if (uid_len != g_local_uid_len ||
+            memcmp(uid, g_local_uid, (size_t)uid_len * 2) != 0) {
+            memcpy(g_local_uid, uid, (size_t)uid_len * 2);
+            g_local_uid_len = uid_len;
+            changed = true;
+        }
+    }
+    if (changed || force) {
+        char txt[kMaxUidChars + 1];
+        uid_to_ascii(uid, uid_len, txt, sizeof(txt));
+        nlog("match_coins: local uid source=%s len=%d uid=\"%s\"%s",
+             source, uid_len, txt, changed ? " (updated)" : "");
+    }
+    return true;
+}
+
+struct CoinSelfInfo {
+    void* bot_prop;
+    int bot;
+    void* uid_prop;
+    void* uid_str;
+    int uid_len;
+    bool local;
+};
+
+void coin_check_self(void* self, int user_id_off, int bot_off, CoinSelfInfo* out) {
+    memset(out, 0, sizeof(*out));
+    if (!self) return;
+    out->bot_prop = *(void**)((char*)self + bot_off);
+    out->bot = (out->bot_prop && *(uint8_t*)((char*)out->bot_prop + 0x18) != 0) ? 1 : 0;
+    out->uid_prop = *(void**)((char*)self + user_id_off);
+    out->uid_str = out->uid_prop ? *(void**)((char*)out->uid_prop + 0x18) : nullptr;
+    out->uid_len = out->uid_str ? uid_string_len(out->uid_str) : -1;
+    if (out->bot) return;
+
+    uint16_t local[kMaxUidChars];
+    int local_len = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_uid_lock);
+        local_len = g_local_uid_len;
+        if (local_len > 0) memcpy(local, g_local_uid, (size_t)local_len * 2);
+    }
+    if (local_len <= 0 || out->uid_len != local_len || out->uid_len <= 0) return;
+    out->local = memcmp((const char*)out->uid_str + 0x14, local,
+                        (size_t)local_len * 2) == 0;
+}
+
+int32_t spawn_points_hook_impl(void* self, int cls_id, int user_id_off,
+                               int bot_off, int prop_off) {
+    const char* cls_name = cls_id == 0 ? "UserInfo" : "TournamentUserInfo";
+    CoinSelfInfo ci;
+    coin_check_self(self, user_id_off, bot_off, &ci);
+
+    void* prop = self ? *(void**)((char*)self + prop_off) : nullptr;
+    int32_t original = prop ? *(int32_t*)((char*)prop + 0x18) : 0;
+    int32_t ret;
+    const char* verdict;
+    if (ci.local) {
+        ret = kUnlimitedSpawnPoints;
+        verdict = "local";
+    } else {
+        ret = original;
+        verdict = ci.bot ? "bot" : "opponent/other";
+    }
+
+    bool logit = false;
+    uint32_t calls = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_coin_log_lock);
+        int found = -1;
+        for (int i = 0; i < g_coin_seen_n; i++) {
+            if (g_coin_seen[i].self == self && g_coin_seen[i].cls_id == cls_id) {
+                found = i;
+                break;
+            }
+        }
+        if (found >= 0) {
+            g_coin_seen[found].calls++;
+            calls = g_coin_seen[found].calls;
+            logit = (calls == 50 || calls == 500 || calls == 5000);
+        } else if (g_coin_seen_n < 16) {
+            g_coin_seen[g_coin_seen_n].self = self;
+            g_coin_seen[g_coin_seen_n].cls_id = cls_id;
+            g_coin_seen[g_coin_seen_n].calls = 1;
+            g_coin_seen_n++;
+            calls = 1;
+            logit = true;
+        } else {
+            static uint32_t overflow_logs = 0;
+            overflow_logs++;
+            calls = overflow_logs;
+            logit = overflow_logs <= 4;
+        }
+    }
+    if (logit) {
+        char local_txt[kMaxUidChars + 1];
+        local_txt[0] = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_uid_lock);
+            if (g_local_uid_len > 0)
+                uid_to_ascii(g_local_uid, g_local_uid_len, local_txt, sizeof(local_txt));
+        }
+        char self_txt[kMaxUidChars + 1];
+        self_txt[0] = 0;
+        if (ci.uid_str && ci.uid_len > 0) {
+            uid_to_ascii((const uint16_t*)((const char*)ci.uid_str + 0x14),
+                         ci.uid_len, self_txt, sizeof(self_txt));
+        }
+        nlog("match_coins_hook: %s self=%p bot=%d self_uid=\"%s\" local_uid=\"%s\" "
+             "prop=%p orig=%d -> %s ret=%d calls=%u",
+             cls_name, self, ci.bot, self_txt, local_txt, prop, original,
+             verdict, ret, calls);
+    }
+    return ret;
+}
+
+int32_t hook_userinfo_spawn_points(void* self) {
+    return spawn_points_hook_impl(self, 0, 0x1B0, 0x218, 0x240);
+}
+
+int32_t hook_tournament_spawn_points(void* self) {
+    return spawn_points_hook_impl(self, 1, 0x250, 0x2B8, 0x2E0);
+}
+
+bool patch_spawn_points_hook(const char* cls_name, const char* tag,
+                             uintptr_t expect_rva, void* target,
+                             int user_id_off, int bot_off, int prop_off) {
+    Il2CppClass* k = find_class("SharedLogic.MergeGame.Models.Implementation", cls_name);
     if (!k) { nlog("match_coins: %s class missing", tag); return false; }
     void* fn = follow_thunks(k, "get_SpawnPoints", 0);
     if (!fn) { nlog("match_coins: %s get_SpawnPoints/0 missing", tag); return false; }
     uintptr_t rva = g_il2cpp_base ? (uintptr_t)fn - g_il2cpp_base : 0;
-    const uint32_t new0 = 0x529FFFE0u; // movz w0, #0xffff
-    const uint32_t new1 = 0xD65F03C0u; // ret
-    uint32_t cur0 = 0, cur1 = 0;
-    memcpy(&cur0, fn, 4);
-    memcpy(&cur1, (char*)fn + 4, 4);
-    nlog("match_coins: %s class=%p fn=%p rva=0x%lx cur=%08x %08x expect_rva=0x%lx",
-         tag, k, fn, (unsigned long)rva, cur0, cur1, (unsigned long)expect_rva);
+    uint32_t cur[4] = { 0, 0, 0, 0 };
+    memcpy(cur, fn, sizeof(cur));
+    struct {
+        uint32_t ldr_x16_pc8; // 0x58000050 = ldr x16, [pc, #8]
+        uint32_t br_x16;      // 0xD61F0200 = br x16
+        uint64_t addr;
+    } __attribute__((packed)) stub;
+    stub.ldr_x16_pc8 = 0x58000050u;
+    stub.br_x16 = 0xD61F0200u;
+    stub.addr = (uint64_t)(uintptr_t)target;
+
+    nlog("match_coins: %s class=%p fn=%p rva=0x%lx cur=%08x %08x %08x %08x expect_rva=0x%lx",
+         tag, k, fn, (unsigned long)rva, cur[0], cur[1], cur[2], cur[3],
+         (unsigned long)expect_rva);
     if (rva != expect_rva) {
         nlog("match_coins: %s rva mismatch -> refusing patch", tag);
         return false;
     }
-    if (cur0 == new0 && cur1 == new1) {
-        nlog("match_coins: %s already patched", tag);
+    if (cur[0] == stub.ldr_x16_pc8 && cur[1] == stub.br_x16 &&
+        memcmp(&cur[2], &stub.addr, sizeof(stub.addr)) == 0) {
+        nlog("match_coins: %s already hooked -> %p", tag, target);
         return true;
     }
-    if (cur0 != expect0 || cur1 != expect1) {
-        nlog("match_coins: %s original bytes mismatch expect=%08x %08x -> refusing patch",
+    const uint32_t expect0 = 0xF81E0FFEu; // str x30, [sp, #-0x20]!
+    const uint32_t expect1 = 0xA9014FF4u; // stp x20, x19, [sp, #0x10]
+    if (cur[0] != expect0 || cur[1] != expect1) {
+        nlog("match_coins: %s prologue mismatch expect=%08x %08x -> refusing patch",
              tag, expect0, expect1);
         return false;
     }
-    uint32_t insns[2] = { new0, new1 };
-    char label[128];
-    snprintf(label, sizeof(label), "%s.get_SpawnPoints", tag);
-    bool ok = write_exec_bytes(fn, insns, sizeof(insns), label);
+    char label[144];
+    snprintf(label, sizeof(label), "%s.get_SpawnPoints->hook", tag);
+    bool ok = write_exec_bytes(fn, &stub, sizeof(stub), label);
     if (ok) {
-        uint32_t back0 = 0, back1 = 0;
-        memcpy(&back0, fn, 4);
-        memcpy(&back1, (char*)fn + 4, 4);
-        nlog("match_coins: %s back=%08x %08x (65535)", tag, back0, back1);
+        uint32_t back[4] = { 0, 0, 0, 0 };
+        memcpy(back, fn, sizeof(back));
+        nlog("match_coins: %s back=%08x %08x -> %p (local only; uid@+0x%x bot@+0x%x prop@+0x%x)",
+             tag, back[0], back[1], target, user_id_off, bot_off, prop_off);
     }
     return ok;
-}
-
-// ------------------------------------------------------- reload interception
-// These stubs are jumped to from patched game methods. They log the trigger
-// into menu.log and neutralize the reload (or return null for dialog builders).
-
-void hook_loader_reload(void* self) {
-    nlog("[hook] Loader.Reload self=%p -> blocked", self);
-}
-void hook_loader_reload_update(void* self) {
-    nlog("[hook] Loader.ReloadOnUpdate self=%p -> blocked", self);
-}
-void hook_loader_reload_sub(void* self) {
-    nlog("[hook] Loader.ReloadOnUpdateSub self=%p -> blocked", self);
-}
-void hook_client_command_reload(void* self, void* args) {
-    nlog("[hook] ClientCommands.Reload self=%p args=%p -> blocked", self, args);
-}
-void* hook_error_dialog(void* self, void* arg) {
-    nlog("[hook] CriticalErrorDialog.Show*AndReload self=%p arg=%p -> blocked/null", self, arg);
-    return nullptr;
-}
-void hook_on_controller_error(void* self, int code, void* msg, void* trace) {
-    nlog("[hook] OnControllerError code=%d self=%p msg=%p trace=%p -> blocked", code, self, msg, trace);
-}
-
-void apply_reload_protection() {
-    if (g_reload_protection) return;
-    g_reload_protection = true;
-    Il2CppClass* loader = find_class("Core", "Loader");
-    Il2CppClass* cc = find_class("Server", "ClientCommands");
-    Il2CppClass* dlg = find_class("UI.Views.Dialogs", "CriticalErrorDialogDisplayer");
-    Il2CppClass* init = find_class("Initialization.InitializationTasks.Implementation", "SharedLogicInitializationTask");
-    nlog("reload_protection: classes loader=%d cc=%d dlg=%d init=%d",
-         loader ? 1 : 0, cc ? 1 : 0, dlg ? 1 : 0, init ? 1 : 0);
-    int ok = 0, total = 0;
-    if (loader) {
-        total += 3;
-        if (patch_method_jump(loader, "Reload", 0, (void*)&hook_loader_reload)) ok++;
-        if (patch_method_jump(loader, "ReloadOnUpdate", 0, (void*)&hook_loader_reload_update)) ok++;
-        if (patch_method_jump(loader, "ReloadOnUpdateSub", 0, (void*)&hook_loader_reload_sub)) ok++;
-    }
-    if (cc) {
-        total++;
-        if (patch_method_jump(cc, "<.ctor>b__9_0", 1, (void*)&hook_client_command_reload)) ok++;
-    }
-    if (dlg) {
-        total += 5;
-        if (patch_method_jump(dlg, "ShowErrorAndReload", 1, (void*)&hook_error_dialog)) ok++;
-        if (patch_method_jump(dlg, "ShowInitializationErrorAndReload", 0, (void*)&hook_error_dialog)) ok++;
-        if (patch_method_jump(dlg, "ShowSessionErrorAndReload", 0, (void*)&hook_error_dialog)) ok++;
-        if (patch_method_jump(dlg, "ShowCdnErrorAndReload", 0, (void*)&hook_error_dialog)) ok++;
-        if (patch_method_jump(dlg, "ShowServerOverloadedAndReload", 0, (void*)&hook_error_dialog)) ok++;
-    }
-    if (init) {
-        total++;
-        if (patch_method_jump(init, "OnControllerError", 3, (void*)&hook_on_controller_error)) ok++;
-    }
-    nlog("reload_protection: applied=%d/%d", ok, total);
-}
-
-// Forced-local execution for ServerActions.
-//
-// SharedController.BeforeEventProcess validates ServerActions and sends them
-// to the server instead of executing them locally. The server then rejects
-// modded state with CommonError, so card upgrades and BattleDone never commit.
-// Context.Execute already contains the full local pipeline
-// (GetValidator+Validate, PreExecute, Execute, ExecuteAsync, Task.Wait, state
-// update), so the IsServerAction result branch is redirected to the existing
-// local-success return at 0x6AD83F4:
-//   6AD8350: 36000520  tbz w0, #0, 0x6AD83F4
-// becomes
-//   6AD8350: 14000029  b   0x6AD83F4
-bool apply_local_action_bypass() {
-    if (g_local_action_bypass) return true;
-    Il2CppClass* sc = find_class("SharedLogic.Processing", "SharedController");
-    if (!sc) {
-        if (!g_bypass_wait_logged) {
-            g_bypass_wait_logged = true;
-            nlog("local_bypass: SharedController not ready yet");
-        }
-        return false;
-    }
-    void* fn = follow_thunks(sc, "BeforeEventProcess", 1);
-    if (!fn) { nlog("local_bypass: BeforeEventProcess fn missing"); return false; }
-    uintptr_t rva = g_il2cpp_base ? (uintptr_t)fn - g_il2cpp_base : 0;
-    const uintptr_t site_off = 0x250; // 0x6AD8350 - 0x6AD8100
-    const uintptr_t expect_rva = 0x6AD8100UL;
-    const uint32_t expect_insn = 0x36000520u; // tbz w0,#0,0x6AD83F4
-    const uint32_t forced_insn = 0x14000029u; // b 0x6AD83F4
-    if (rva != expect_rva) {
-        nlog("local_bypass: unexpected BeforeEventProcess rva=0x%lx fn=%p",
-             (unsigned long)rva, fn);
-        return false;
-    }
-    uint8_t* site = (uint8_t*)fn + site_off;
-    uint32_t cur = 0;
-    memcpy(&cur, site, sizeof(cur));
-    nlog("local_bypass: fn=%p site=%p cur=%08x expect=%08x",
-         fn, (void*)site, cur, expect_insn);
-    if (cur == forced_insn) {
-        g_local_action_bypass = true;
-        return true;
-    }
-    if (cur != expect_insn) {
-        nlog("local_bypass: instruction mismatch -> refusing patch");
-        return false;
-    }
-    bool ok = write_exec_bytes(site, &forced_insn, sizeof(forced_insn),
-                               "BeforeEventProcess.local_bypass");
-    nlog("local_bypass: applied=%d", ok ? 1 : 0);
-    if (ok) {
-        uint32_t back = 0;
-        memcpy(&back, site, sizeof(back));
-        nlog("local_bypass: back=%08x (local branch forced)", back);
-        g_local_action_bypass = true;
-    }
-    return ok;
-}
-
-void ensure_code_patches() {
-    if (g_reload_protection && g_local_action_bypass) return;
-    if (!api.ok) load_api();
-    if (!api.ok) return;
-    if (!g_reload_protection &&
-        find_class("SharedLogic.Processing", "SharedController") &&
-        find_class("Core", "Loader")) {
-        apply_reload_protection();
-    }
-    if (!g_local_action_bypass) apply_local_action_bypass();
 }
 
 void apply_no_ads() {
@@ -922,32 +1016,25 @@ void apply_pass_unlock() {
     nlog("pass unlock HasBought(0)=%d HasBought(1)=%d HasPremium(1)=%d", a, b, c);
 }
 
-// Unlimited in-match spawn coins. Every read of userInfo.SpawnPoints goes
-// through one of these three virtual overrides:
-//   BaseUserInfo.get_SpawnPoints         0x6B31AE0  (ldr w0,[x0,#0x84]; ret)
-//   UserInfo.get_SpawnPoints             0x6B49D98  (SignalProp at +0x240)
-//   TournamentUserInfo.get_SpawnPoints   0x6B4349C  (SignalProp at +0x2E0)
-// Returning 65535 makes the UI show abundant coins, makes
-// BattleField.IsEnoughSpawnPoints pass, and after each spawn the game's own
-// "SpawnPoints = SpawnPoints - SpawnCost" write still happens but the next
-// read returns 65535 again. Does not need the shared controller, so it can be
-// applied at any time after il2cpp is loaded.
+// Unlimited in-match spawn coins for the local player only. Hooks and
+// identity logic are defined above; BaseUserInfo.get_SpawnPoints is untouched.
 bool apply_unlimited_match_coins() {
-    if (g_unlimited_match_coins) return true;
     if (!api.ok) load_api();
     if (!api.ok) { nlog("match_coins: api not ready"); return false; }
-    bool base = patch_spawn_points_getter(
-        "SharedLogic.MergeGame.Models.Interface", "BaseUserInfo", "BaseUserInfo",
-        0x6B31AE0UL, 0xB9408400u, 0xD65F03C0u);
-    bool user = patch_spawn_points_getter(
-        "SharedLogic.MergeGame.Models.Implementation", "UserInfo", "UserInfo",
-        0x6B49D98UL, 0xF81E0FFEu, 0xA9014FF4u);
-    bool tour = patch_spawn_points_getter(
-        "SharedLogic.MergeGame.Models.Implementation", "TournamentUserInfo", "TournamentUserInfo",
-        0x6B4349CUL, 0xF81E0FFEu, 0xA9014FF4u);
-    g_unlimited_match_coins = base && user && tour;
-    nlog("match_coins: base=%d user=%d tournament=%d applied=%d",
-         base ? 1 : 0, user ? 1 : 0, tour ? 1 : 0, g_unlimited_match_coins ? 1 : 0);
+    if (g_unlimited_match_coins) {
+        refresh_local_user_id(false);
+        return true;
+    }
+    bool user = patch_spawn_points_hook(
+        "UserInfo", "UserInfo", 0x6B49D98UL,
+        (void*)&hook_userinfo_spawn_points, 0x1B0, 0x218, 0x240);
+    bool tour = patch_spawn_points_hook(
+        "TournamentUserInfo", "TournamentUserInfo", 0x6B4349CUL,
+        (void*)&hook_tournament_spawn_points, 0x250, 0x2B8, 0x2E0);
+    g_unlimited_match_coins = user && tour;
+    refresh_local_user_id(true);
+    nlog("match_coins: user=%d tournament=%d applied=%d (local-player only, base untouched)",
+         user ? 1 : 0, tour ? 1 : 0, g_unlimited_match_coins ? 1 : 0);
     return g_unlimited_match_coins;
 }
 
@@ -1141,7 +1228,6 @@ bool ensure_ready() {
     if (!api.ok) return false;
     if (g_state < 1) g_state = 1;
     resolve_game(true);
-    ensure_code_patches();
     return g_controller != nullptr && g_resources != nullptr;
 }
 
@@ -1165,7 +1251,6 @@ JNIEXPORT jboolean JNICALL Java_com_modmenu_Native_nInit(JNIEnv*, jclass) {
     if (g_booted) return JNI_TRUE;
     g_booted = true;
     nlog("native init requested");
-    ensure_code_patches();
     return JNI_TRUE;
 }
 
@@ -1206,9 +1291,9 @@ JNIEXPORT jstring JNICALL Java_com_modmenu_Native_nDiag(JNIEnv* env, jclass) {
         int hard = ready ? get_resource(2) : -1;
         int floors = 0;
         for (int i = 0; i < 32; i++) if (g_floor[i] > 0) floors++;
-        snprintf(buf, sizeof(buf), "api=%d ctrl=%d gold=%d gems=%d floors=%d prot=%d coins=%d",
+        snprintf(buf, sizeof(buf), "api=%d ctrl=%d gold=%d gems=%d floors=%d prot=0 coins=%d uid=%d",
                  api.ok ? 1 : 0, g_controller ? 1 : 0, gold, hard, floors,
-                 g_reload_protection ? 1 : 0, g_unlimited_match_coins ? 1 : 0);
+                 g_unlimited_match_coins ? 1 : 0, has_local_uid() ? 1 : 0);
         nlog("diag: %s", buf);
     }
     return env->NewStringUTF(buf);
@@ -1216,7 +1301,7 @@ JNIEXPORT jstring JNICALL Java_com_modmenu_Native_nDiag(JNIEnv* env, jclass) {
 
 JNIEXPORT void JNICALL Java_com_modmenu_Native_nMaintain(JNIEnv*, jclass) {
     std::lock_guard<std::mutex> lk(g_lock);
-    ensure_code_patches();
+    if (g_unlimited_match_coins) refresh_local_user_id(false);
     maintain_resources();
 }
 
@@ -1266,8 +1351,8 @@ JNIEXPORT jint JNICALL Java_com_modmenu_Native_nAddResource(JNIEnv*, jclass, jin
 JNIEXPORT jint JNICALL Java_com_modmenu_Native_nSetCheat(JNIEnv*, jclass, jint id, jboolean on) {
     std::lock_guard<std::mutex> lk(g_lock);
     if (!on) return 1;
-    // Match coins only patches static il2cpp method bodies, so it does not
-    // depend on SharedController/Player being resolved yet.
+    // Match coins only replaces two UserInfo getters with local-only hooks;
+    // it does not depend on SharedController/Player being resolved yet.
     if (id == 3) {
         bool ok = apply_unlimited_match_coins();
         nlog("cheat 3 match_coins: applied=%d", ok ? 1 : 0);
