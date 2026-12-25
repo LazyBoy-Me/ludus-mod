@@ -1047,16 +1047,32 @@ uintptr_t g_diag_resume_tour_set_sp = 0;
     DIAG_LOAD_GLOBAL("x16", sym) \
     "br x16\n"
 
+// mod-16: suppress the server-rejection resync for the local player's
+// SpawnUnitAction only. MessageReceived arms a short, object-targeted window
+// when it sees a rejected local SpawnUnitAction response; TryUpdateState
+// consumes that window and returns without rebuilding battle state from the
+// server (which would roll back locally predicted extra units).
+std::mutex g_suppress_lock;
+void* g_suppress_self = nullptr;
+uint64_t g_suppress_until_ms = 0;
+uint32_t g_suppress_armed = 0;
+uint32_t g_suppress_skipped = 0;
+uint64_t g_suppress_last_log_ms = 0;
+
 extern "C" __attribute__((naked, noinline)) void hook_diag_try_update_state() {
     asm volatile(
         DIAG_SAVE_ARGS()
-        "bl diag_log_try_update\n"
+        "bl diag_pre_try_update\n"
+        "mov w17, w0\n"
         DIAG_RESTORE_ARGS()
+        "cbnz w17, 1f\n"
         "str x30, [sp, #-0x40]!\n"
         "stp x24, x23, [sp, #0x10]\n"
         "stp x22, x21, [sp, #0x20]\n"
         "stp x20, x19, [sp, #0x30]\n"
         DIAG_JUMP(g_diag_resume_try_update)
+        "1:\n"
+        "ret\n"
     );
 }
 
@@ -1276,11 +1292,37 @@ DiagCounter g_dc_try_update, g_dc_update, g_dc_msg_recv, g_dc_process_action,
             g_dc_loader_reload, g_dc_loader_reload_update,
             g_dc_userinfo_set_sp, g_dc_tour_set_sp;
 
-extern "C" void diag_log_try_update(void* self, void* a1, void* a2) {
+extern "C" bool diag_pre_try_update(void* self, void* a1, void* a2) {
     (void)a1; (void)a2;
-    if (!diag_should_log(g_dc_try_update, 80, 20)) return;
-    nlog("diag: [%llu] TryUpdateState self=%p n=%u",
-         (unsigned long long)mono_ms(), self, g_dc_try_update.n);
+    uint64_t now = mono_ms();
+    bool skip = false;
+    uint32_t skipped = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_suppress_lock);
+        if (g_suppress_self && now <= g_suppress_until_ms) {
+            if (self == g_suppress_self) {
+                skip = true;
+                g_suppress_self = nullptr;
+                g_suppress_until_ms = 0;
+                skipped = ++g_suppress_skipped;
+            }
+        } else if (g_suppress_self) {
+            g_suppress_self = nullptr;
+            g_suppress_until_ms = 0;
+        }
+    }
+    if (skip) {
+        if (skipped <= 40 || (skipped % 20) == 0) {
+            nlog("diag: [%llu] TryUpdateState self=%p SKIPPED local-spawn resync #%u",
+                 (unsigned long long)now, self, skipped);
+        }
+        return true;
+    }
+    if (diag_should_log(g_dc_try_update, 80, 20)) {
+        nlog("diag: [%llu] TryUpdateState self=%p n=%u",
+             (unsigned long long)now, self, g_dc_try_update.n);
+    }
+    return false;
 }
 
 extern "C" void diag_log_update(void* self, void* a1, void* a2) {
@@ -1290,14 +1332,141 @@ extern "C" void diag_log_update(void* self, void* a1, void* a2) {
          (unsigned long long)mono_ms(), self, g_dc_update.n);
 }
 
+bool cs_to_buf(void* s, char* out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = 0;
+    if (!s) return false;
+    int len = uid_string_len(s);
+    if (len <= 0 || len > 8192) return false;
+    int n = len < (int)(cap - 1) ? len : (int)(cap - 1);
+    uid_to_ascii((const uint16_t*)((const char*)s + 0x14), n, out, cap);
+    return out[0] != 0;
+}
+
+const char* find_last_str(const char* hay, const char* needle) {
+    if (!hay || !needle || !*needle) return nullptr;
+    const char* found = nullptr;
+    const char* p = hay;
+    size_t n = strlen(needle);
+    while ((p = strstr(p, needle)) != nullptr) {
+        found = p;
+        p += n;
+    }
+    return found;
+}
+
+bool json_get_int_field_last(const char* json, const char* key, long* out) {
+    if (!json || !key || !out) return false;
+    char needle[64];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    const char* p = find_last_str(json, needle);
+    if (!p) return false;
+    p += strlen(needle);
+    const char* colon = strchr(p, ':');
+    if (!colon) return false;
+    p = colon + 1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '-' && (*p < '0' || *p > '9')) return false;
+    char* end = nullptr;
+    long v = strtol(p, &end, 10);
+    if (end == p) return false;
+    *out = v;
+    return true;
+}
+
+bool json_get_string_field_last(const char* json, const char* key,
+                                char* out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = 0;
+    if (!json || !key) return false;
+    char needle[64];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    const char* p = find_last_str(json, needle);
+    if (!p) return false;
+    p += strlen(needle);
+    const char* colon = strchr(p, ':');
+    if (!colon) return false;
+    p = colon + 1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return false;
+    p++;
+    size_t j = 0;
+    while (*p && *p != '"' && *p != '\\' && j + 1 < cap) out[j++] = *p++;
+    out[j] = 0;
+    return j > 0;
+}
+
+bool get_local_uid_ascii(char* out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = 0;
+    std::lock_guard<std::mutex> lk(g_uid_lock);
+    if (g_local_uid_len <= 0 || g_local_uid_len > kMaxUidChars) return false;
+    uid_to_ascii(g_local_uid, g_local_uid_len, out, cap);
+    return out[0] != 0;
+}
+
 extern "C" void diag_log_msg_recv(void* ctrl, void* msg, void* a2) {
     (void)a2;
-    if (!diag_should_log(g_dc_msg_recv, 160, 5)) return;
-    char action[220];
-    action[0] = 0;
-    if (msg) diag_cs_string(*(void**)((char*)msg + 0x10), action, sizeof(action));
-    nlog("diag: [%llu] MessageReceived ctrl=%p msg=%p action=\"%s\" n=%u",
-         (unsigned long long)mono_ms(), ctrl, msg, action, g_dc_msg_recv.n);
+    uint64_t now = mono_ms();
+    char json[4096];
+    json[0] = 0;
+    if (msg) cs_to_buf(*(void**)((char*)msg + 0x10), json, sizeof(json));
+
+    long err = 0, uid = 0;
+    bool has_err = false, has_uid = false;
+    char sender[160];
+    sender[0] = 0;
+    bool spawn = false, local = false, rejected = false, armed = false;
+    if (json[0]) {
+        has_err = json_get_int_field_last(json, "ErrorCode", &err);
+        has_uid = json_get_int_field_last(json, "UniqueId", &uid);
+        json_get_string_field_last(json, "SenderId", sender, sizeof(sender));
+        if (!sender[0]) {
+            const char* ep = strstr(json, "\\\"ExecutorId\\\":\\\"");
+            static const char epre[] = "\\\"ExecutorId\\\":\\\"";
+            if (ep) {
+                ep += sizeof(epre) - 1;
+                size_t j = 0;
+                while (*ep && *ep != '\\' && *ep != '"' && j + 1 < sizeof(sender))
+                    sender[j++] = *ep++;
+                sender[j] = 0;
+            }
+        }
+        spawn = strstr(json, "SpawnUnitAction") != nullptr;
+        char local_uid[160];
+        local_uid[0] = 0;
+        if (get_local_uid_ascii(local_uid, sizeof(local_uid)) && sender[0]) {
+            local = strcmp(sender, local_uid) == 0;
+        }
+        bool empty_parts = strstr(json, "\\\"Participants\\\":[]") != nullptr;
+        bool id_zero = strstr(json, "\\\"ID\\\":0") != nullptr;
+        rejected = spawn && local &&
+                   ((has_err && err != 0) || (empty_parts && id_zero));
+        if (rejected && ctrl) {
+            void* self = *(void**)((char*)ctrl + 0x70);
+            if (self) {
+                std::lock_guard<std::mutex> lk(g_suppress_lock);
+                g_suppress_self = self;
+                g_suppress_until_ms = now + 150;
+                g_suppress_armed++;
+                armed = true;
+            }
+        }
+    }
+
+    if (diag_should_log(g_dc_msg_recv, 160, 5)) {
+        uint32_t armed_total = 0, skipped_total = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_suppress_lock);
+            armed_total = g_suppress_armed;
+            skipped_total = g_suppress_skipped;
+        }
+        nlog("diag: [%llu] MessageReceived ctrl=%p msg=%p err=%ld(has=%d) uid=%ld "
+             "sender=\"%s\" spawn=%d local=%d rejected=%d armed=%d(%u/%u) n=%u action=\"%.180s\"",
+             (unsigned long long)now, ctrl, msg, err, has_err ? 1 : 0, uid,
+             sender, spawn ? 1 : 0, local ? 1 : 0, rejected ? 1 : 0,
+             armed ? 1 : 0, armed_total, skipped_total, g_dc_msg_recv.n, json);
+    }
 }
 
 extern "C" void diag_log_process_action(void* ctrl, void* action, void* a2) {
